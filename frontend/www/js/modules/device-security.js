@@ -12,7 +12,7 @@
  * @module device-security
  */
 
-import APIClient from './api-client.js?v=0.4.9';
+import APIClient from './api-client.js?v=0.4.9-beta.1';
 
 /**
  * DeviceSecurityUI - Manages device lock screen configuration UI
