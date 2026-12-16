@@ -9,7 +9,7 @@
  * v0.0.8: createAction now adds tap step to flow before creating action
  */
 
-import { showToast } from './toast.js?v=0.4.7';
+import { showToast } from './toast.js?v=0.4.8';
 
 /**
  * Prompt user for text input
