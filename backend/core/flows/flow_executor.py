@@ -2949,6 +2949,8 @@ class FlowExecutor:
 
             return True
 
+        except (LoopBreakException, LoopContinueException):
+            raise
         except Exception as e:
             logger.error(f"  Conditional evaluation failed: {e}")
             return False
@@ -3067,6 +3069,9 @@ class FlowExecutor:
 
         try:
             return await handler(device_id, step, result)
+        except (LoopBreakException, LoopContinueException):
+            # Only the innermost enclosing loop can consume these signals.
+            raise
         except Exception as e:
             logger.error(f"  Nested step {step.step_type} failed: {e}")
             return False
@@ -4127,7 +4132,7 @@ class FlowExecutor:
         Supports:
         - Fixed iterations: iterations=5
         - Loop variable: loop_variable="i" sets ${i} to current iteration (0-indexed)
-        - Break/continue via special return values
+        - Break/continue via control signals, including inside conditionals
         """
         iterations = step.iterations or 1
         loop_steps = step.loop_steps or []
@@ -4156,15 +4161,6 @@ class FlowExecutor:
                     success = await self._execute_single_step(
                         device_id, nested_step, result
                     )
-
-                    # Check for break/continue signals
-                    if nested_step.step_type == FlowStepType.BREAK_LOOP:
-                        logger.debug(f"    Breaking out of loop at iteration {i + 1}")
-                        return True
-
-                    if nested_step.step_type == FlowStepType.CONTINUE_LOOP:
-                        logger.debug(f"    Continuing to next iteration from {i + 1}")
-                        break  # Break inner loop, continue outer
 
                     if not success:
                         if step.retry_on_failure:
