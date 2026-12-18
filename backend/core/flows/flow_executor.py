@@ -25,6 +25,7 @@ from .flow_models import (
     StepResult,
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
+from utils import anchored_selector
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
@@ -2565,13 +2566,19 @@ class FlowExecutor:
                             "height": sensor.source.custom_bounds.height,
                         }
 
-                    match = self.element_finder.find_element(
-                        ui_elements=ui_elements,
-                        resource_id=sensor.source.element_resource_id,
-                        element_text=sensor.source.element_text,
-                        element_class=sensor.source.element_class,
-                        stored_bounds=stored_bounds,
-                    )
+                    anchored = getattr(sensor.source, "anchored", None)
+                    if anchored:
+                        # #27: anchor is rechecked in this same snapshot, and a
+                        # miss or an ambiguous match fails only this sensor.
+                        match = self._anchored_match(ui_elements, anchored)
+                    else:
+                        match = self.element_finder.find_element(
+                            ui_elements=ui_elements,
+                            resource_id=sensor.source.element_resource_id,
+                            element_text=sensor.source.element_text,
+                            element_class=sensor.source.element_class,
+                            stored_bounds=stored_bounds,
+                        )
 
                     if not match.found:
                         logger.warning(
@@ -2590,6 +2597,8 @@ class FlowExecutor:
 
                     # Extract value from element's text using extraction rule
                     raw_text = match.element.get("text", "") if match.element else ""
+                    if anchored and match.element and not raw_text:
+                        raw_text = anchored_selector.element_text(match.element)
                     if raw_text:
                         value = self.text_extractor.extract(
                             raw_text, sensor.extraction_rule
@@ -2629,7 +2638,7 @@ class FlowExecutor:
 
                     # Check if element moved significantly from stored position
                     if (
-                        match.method != "stored_bounds"
+                        match.method not in ("stored_bounds", "anchored")
                         and stored_bounds
                         and match.bounds
                     ):
@@ -2727,6 +2736,26 @@ class FlowExecutor:
             logger.error(f"  Sensor capture failed: {e}", exc_info=True)
             return False
 
+    @staticmethod
+    def _anchored_match(ui_elements, selector) -> ElementMatch:
+        """Run an anchored selector (#27) and shape it like an ElementMatch."""
+        resolved = anchored_selector.resolve(ui_elements or [], selector)
+        if not resolved.found:
+            return ElementMatch(
+                found=False,
+                method="anchored",
+                confidence=0.0,
+                message=f"anchored selector: {resolved.error}",
+            )
+        return ElementMatch(
+            found=True,
+            element=resolved.element,
+            bounds=resolved.element.get("bounds"),
+            method="anchored",
+            confidence=1.0,
+            message="",
+        )
+
     def _find_sensor_by_stable_id(self, current_device_id: str, sensor_id: str):
         """
         Try to find a sensor that may have been created on a different device port
@@ -2763,43 +2792,54 @@ class FlowExecutor:
                 "class": "android.widget.TextView"  # optional
             }
         """
-        if not step.validation_element:
+        # validation_elements (#27): several elements, all required, checked
+        # against ONE UI dump. validation_element alone works as before.
+        expected = list(step.validation_elements or [])
+        if step.validation_element:
+            expected.insert(0, step.validation_element)
+        if not expected:
             logger.error("  validate_screen step missing validation_element")
             return False
 
-        logger.debug(f"  Validating screen for element: {step.validation_element}")
+        logger.debug(f"  Validating screen for elements: {expected}")
 
         try:
-            # Get UI elements
+            # One snapshot for every required element
             ui_elements = await self.adb_bridge.get_ui_elements(device_id)
 
-            # Search for matching element
-            expected_text = step.validation_element.get("text")
-            expected_class = step.validation_element.get("class")
+            missing = [
+                spec
+                for spec in expected
+                if not any(self._validation_matches(el, spec) for el in ui_elements)
+            ]
+            if missing:
+                logger.warning(
+                    f"  Screen validation failed: {len(missing)}/{len(expected)} "
+                    f"elements not found: {missing}"
+                )
+                return False
 
-            for element in ui_elements:
-                # Check text match
-                if expected_text:
-                    element_text = element.get("text", "")
-                    if expected_text.lower() not in element_text.lower():
-                        continue
-
-                # Check class match (if specified)
-                if expected_class:
-                    element_class = element.get("class", "")
-                    if expected_class != element_class:
-                        continue
-
-                # Found matching element
-                logger.debug(f"  Screen validation passed: found element")
-                return True
-
-            logger.warning(f"  Screen validation failed: element not found")
-            return False
+            logger.debug(f"  Screen validation passed: found {len(expected)} element(s)")
+            return True
 
         except Exception as e:
             logger.error(f"  Screen validation error: {e}", exc_info=True)
             return False
+
+    @staticmethod
+    def _validation_matches(element: Dict[str, Any], spec: Dict[str, Any]) -> bool:
+        """Text is a case-insensitive substring match (as before); class exact."""
+        expected_text = spec.get("text")
+        expected_class = spec.get("class")
+        if expected_text:
+            element_text = element.get("text", "") or ""
+            if expected_text.lower() not in element_text.lower():
+                return False
+        if expected_class and expected_class != element.get("class", ""):
+            return False
+        # Neither text nor class (e.g. only resource_id): matched before,
+        # keep that so existing flows behave the same.
+        return True
 
     async def _execute_go_home(
         self, device_id: str, step: FlowStep, result: FlowExecutionResult

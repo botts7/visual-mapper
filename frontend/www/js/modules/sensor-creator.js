@@ -1045,7 +1045,9 @@ class SensorCreator {
                 element_class: this.currentElement.class || null,
                 element_resource_id: this.currentElement.resource_id || null,
                 screen_activity: this.screenActivity || null,
-                custom_bounds: this.currentElement.bounds || null
+                custom_bounds: this.currentElement.bounds || null,
+                // Anchored selector (#27) has no form fields yet: keep it on edit
+                anchored: (this.editMode && this.editingSensor.source && this.editingSensor.source.anchored) || null
             },
             extraction_rule: this._buildExtractionRule(),
             update_interval_seconds: parseInt(document.getElementById('updateInterval').value),

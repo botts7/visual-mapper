@@ -114,7 +114,7 @@ function getFallbackSchema() {
             go_back: { required: [], optional: ["description"] },
             capture_sensors: { required: ["sensor_ids"], optional: ["description"] },
             execute_action: { required: ["action_id"], optional: ["description"] },
-            validate_screen: { required: [], optional: ["validation_element", "description"] }
+            validate_screen: { required: [], optional: ["validation_element", "validation_elements", "description"] }
         },
         categories: {
             app_control: ["launch_app", "go_home", "go_back"],

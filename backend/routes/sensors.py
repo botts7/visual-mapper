@@ -368,6 +368,16 @@ async def update_sensor(sensor: SensorDefinition):
         if validation_error:
             raise HTTPException(status_code=400, detail=validation_error)
 
+        # The sensor editor rebuilds `source` without `anchored` (#27); keep
+        # the stored selector unless the request sent one (or an explicit null).
+        stored = deps.sensor_manager.get_sensor(sensor.device_id, sensor.sensor_id)
+        if (
+            stored
+            and getattr(stored.source, "anchored", None)
+            and "anchored" not in sensor.source.model_fields_set
+        ):
+            sensor.source.anchored = stored.source.anchored
+
         updated_sensor = deps.sensor_manager.update_sensor(sensor)
 
         # Republish MQTT discovery to update Home Assistant (if MQTT enabled)
