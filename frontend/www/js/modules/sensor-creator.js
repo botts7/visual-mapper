@@ -125,6 +125,9 @@ class SensorCreator {
         // Populate form with element data
         this._populateForm(element, elementIndex);
 
+        // Dialog is reused: a new sensor starts with freshness tracking off
+        document.getElementById('trackFreshness').checked = false;
+
         // Apply pre-fill options from suggestions (override defaults)
         if (options.name) {
             const nameInput = document.getElementById('sensorName');
@@ -333,6 +336,14 @@ class SensorCreator {
                     <div class="form-group">
                         <label class="form-label">Update Interval (seconds)</label>
                         <input type="number" id="updateInterval" value="60" min="5" max="3600" class="form-input">
+                    </div>
+
+                    <!-- Freshness tracking (#26) -->
+                    <div class="form-group">
+                        <label class="form-checkbox-label">
+                            <input type="checkbox" id="trackFreshness">
+                            Track freshness (last attempt, last success, source time and failures as attributes)
+                        </label>
                     </div>
 
                     <!-- Preview -->
@@ -571,6 +582,7 @@ class SensorCreator {
         document.getElementById('stateClass').value = sensor.state_class || 'none';
         document.getElementById('sensorIcon').value = sensor.icon || 'mdi:cellphone';
         document.getElementById('updateInterval').value = sensor.update_interval_seconds;
+        document.getElementById('trackFreshness').checked = sensor.track_freshness || false;
         document.getElementById('extractNumeric').checked = sensor.extraction_rule.extract_numeric || false;
         document.getElementById('removeUnit').checked = sensor.extraction_rule.remove_unit || false;
         document.getElementById('fallbackValue').value = sensor.extraction_rule.fallback_value || '';
@@ -1049,6 +1061,7 @@ class SensorCreator {
             },
             extraction_rule: this._buildExtractionRule(),
             update_interval_seconds: parseInt(document.getElementById('updateInterval').value),
+            track_freshness: document.getElementById('trackFreshness').checked,
             enabled: this.editMode ? this.editingSensor.enabled : true
         };
 

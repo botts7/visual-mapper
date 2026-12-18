@@ -7,6 +7,8 @@ Pydantic models for sensor definitions and text extraction.
 
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field, field_validator
+
+from .freshness import SensorFreshness
 from datetime import datetime
 from enum import Enum
 
@@ -293,7 +295,14 @@ class SensorDefinition(BaseModel):
             return "none"
         return v
 
-    # Current State (runtime, not persisted)
+    # Freshness metadata (#26), opt-in. See core/sensors/freshness.py.
+    track_freshness: bool = Field(
+        False,
+        description="Track last attempt, last success and source time separately",
+    )
+    freshness: Optional[SensorFreshness] = None
+
+    # Current State (saved with the sensor, so it survives a restart)
     current_value: Optional[str] = None
     last_updated: Optional[datetime] = None
     error_message: Optional[str] = None

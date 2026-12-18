@@ -18,6 +18,7 @@ from core.sensors.sensor_models import (
     MQTTDiscoveryConfig,
     SensorStateUpdate,
 )
+from core.sensors.freshness import freshness_attributes
 from utils.version import APP_VERSION
 
 # Import ActionDefinition for action discovery
@@ -726,6 +727,8 @@ class MQTTManager:
                         ),
                         "device_id": sensor.device_id,
                     }
+                    # Opt-in freshness metadata (#26); {} for other sensors
+                    attributes.update(freshness_attributes(sensor))
                     attributes_json = json.dumps(attributes)
                     if IS_WINDOWS:
                         self.client.publish(

@@ -20,6 +20,7 @@ import re
 from routes import get_deps
 from services.sensor_publish import should_publish_cached_state
 from core.sensors.sensor_models import SensorDefinition, TextExtractionRule
+from core.sensors.freshness import carry_over_state
 from core.sensors.text_extractor import TextExtractor
 from core.mqtt.ha_device_classes import (
     validate_unit_for_device_class,
@@ -367,6 +368,12 @@ async def update_sensor(sensor: SensorDefinition):
         )
         if validation_error:
             raise HTTPException(status_code=400, detail=validation_error)
+
+        # Keep freshness opt-in and history (#26) when the editor sends a
+        # sensor without them.
+        carry_over_state(
+            sensor, deps.sensor_manager.get_sensor(sensor.device_id, sensor.sensor_id)
+        )
 
         updated_sensor = deps.sensor_manager.update_sensor(sensor)
 
@@ -803,6 +810,7 @@ async def export_sensors(device_id: str):
             # Remove runtime-specific fields that shouldn't be exported
             sensor_dict.pop("last_updated", None)
             sensor_dict.pop("last_value", None)
+            sensor_dict.pop("freshness", None)  # per-install history (#26)
             export_data.append(sensor_dict)
 
         return {
