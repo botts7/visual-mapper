@@ -2949,6 +2949,9 @@ class FlowExecutor:
 
             return True
 
+        except LoopControlSignal:
+            # break_loop / continue_loop belong to the enclosing loop (#28)
+            raise
         except Exception as e:
             logger.error(f"  Conditional evaluation failed: {e}")
             return False
@@ -3067,6 +3070,9 @@ class FlowExecutor:
 
         try:
             return await handler(device_id, step, result)
+        except LoopControlSignal:
+            # Not a failure: let it reach the nearest enclosing loop (#28)
+            raise
         except Exception as e:
             logger.error(f"  Nested step {step.step_type} failed: {e}")
             return False
@@ -4127,7 +4133,8 @@ class FlowExecutor:
         Supports:
         - Fixed iterations: iterations=5
         - Loop variable: loop_variable="i" sets ${i} to current iteration (0-indexed)
-        - Break/continue via special return values
+        - break_loop / continue_loop anywhere in the body, including inside
+          conditionals. They apply to the nearest enclosing loop.
         """
         iterations = step.iterations or 1
         loop_steps = step.loop_steps or []
@@ -4153,18 +4160,11 @@ class FlowExecutor:
             # Execute nested steps
             for nested_step in loop_steps:
                 try:
+                    # break_loop / continue_loop raise a LoopControlSignal, also
+                    # from inside nested conditionals, caught below.
                     success = await self._execute_single_step(
                         device_id, nested_step, result
                     )
-
-                    # Check for break/continue signals
-                    if nested_step.step_type == FlowStepType.BREAK_LOOP:
-                        logger.debug(f"    Breaking out of loop at iteration {i + 1}")
-                        return True
-
-                    if nested_step.step_type == FlowStepType.CONTINUE_LOOP:
-                        logger.debug(f"    Continuing to next iteration from {i + 1}")
-                        break  # Break inner loop, continue outer
 
                     if not success:
                         if step.retry_on_failure:
@@ -4292,13 +4292,21 @@ class FlowExecutor:
 
 
 # Custom exceptions for loop control flow
-class LoopBreakException(Exception):
+class LoopControlSignal(Exception):
+    """Base for loop control signals. Not an error: nested handlers re-raise it
+    so it reaches the nearest enclosing loop. Outside any loop it surfaces as a
+    failed step."""
+
+
+class LoopBreakException(LoopControlSignal):
     """Signal to break out of current loop"""
 
-    pass
+    def __init__(self):
+        super().__init__("break_loop used outside a loop")
 
 
-class LoopContinueException(Exception):
+class LoopContinueException(LoopControlSignal):
     """Signal to continue to next loop iteration"""
 
-    pass
+    def __init__(self):
+        super().__init__("continue_loop used outside a loop")
