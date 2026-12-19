@@ -29,6 +29,8 @@ from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
 from core.navigation_manager import NavigationManager
+from core.sensors import freshness
+from services.sensor_publish import sensor_attributes
 from ml_components.navigation_models import compute_screen_id, extract_ui_landmarks
 
 logger = logging.getLogger(__name__)
@@ -452,7 +454,7 @@ class FlowExecutor:
 
         # Ensure both are naive for comparison (strip timezone if present)
         if hasattr(last_updated, 'tzinfo') and last_updated.tzinfo is not None:
-            last_updated = last_updated.replace(tzinfo=None)
+            last_updated = last_updated.astimezone(timezone.utc).replace(tzinfo=None)
 
         elapsed_seconds = (now - last_updated).total_seconds()
         interval = sensor.update_interval_seconds
@@ -2277,6 +2279,9 @@ class FlowExecutor:
 
         logger.debug(f"  Capturing {len(sensors_to_capture)}/{len(step.sensor_ids)} sensors (interval-based filtering)")
 
+        # Freshness (#26): ids already handled, so a late error can't relabel them
+        freshness_done = set()
+
         try:
             # 0a. Quick check for NotificationShade/StatusBar - dismiss immediately if present
             current_activity = await self.adb_bridge.get_current_activity(device_id)
@@ -2518,6 +2523,9 @@ class FlowExecutor:
             screenshot_bytes = await self.adb_bridge.capture_screenshot(device_id)
             if not screenshot_bytes:
                 logger.error("  Failed to capture screenshot")
+                await self._record_capture_failures(
+                    device_id, sensors_to_capture, "screenshot_failed"
+                )
                 return False
 
             # Convert to PIL Image for text extraction
@@ -2532,6 +2540,8 @@ class FlowExecutor:
             # 3. Extract each sensor and collect for batch publishing
             # Only process sensors that need updating (filtered by interval above)
             sensor_updates = []  # List of (sensor, value) tuples for batch publishing
+            failed_reads = []  # (sensor, reason) for freshness tracking (#26)
+            fallback_used = set()  # published a fallback, but the read failed
             cached_count = 0
             empty_count = 0  # Element found but extraction yielded nothing usable
             interval_skipped_count = len(step.sensor_ids) - len(sensors_to_capture)
@@ -2541,6 +2551,7 @@ class FlowExecutor:
                     cached_value = self._session_captured_sensors[sensor_id]
                     result.captured_sensors[sensor_id] = cached_value
                     cached_count += 1
+                    freshness_done.add(sensor_id)  # not a new read
                     logger.debug(
                         f"  Sensor {sensor_id}: using cached value '{cached_value}'"
                     )
@@ -2577,6 +2588,7 @@ class FlowExecutor:
                         logger.warning(
                             f"  Could not locate element for {sensor.friendly_name}: {match.message}"
                         )
+                        failed_reads.append((sensor, freshness.REASON_NOT_FOUND))
                         continue
 
                     # Log detection method for debugging
@@ -2603,6 +2615,7 @@ class FlowExecutor:
                             if sensor.extraction_rule
                             else None
                         )
+                        fallback_used.add(sensor_id)
 
                     # Empty/missing extraction is a failed capture, not a value.
                     # Keep last good current_value + last_updated, don't cache,
@@ -2616,6 +2629,7 @@ class FlowExecutor:
                             f"(raw text {raw_text!r}), keeping last value"
                         )
                         empty_count += 1
+                        failed_reads.append((sensor, freshness.REASON_EMPTY))
                         continue
 
                     # Store in result and session cache
@@ -2671,7 +2685,27 @@ class FlowExecutor:
 
                 except Exception as e:
                     logger.error(f"  Failed to extract sensor {sensor_id}: {e}")
+                    failed_reads.append(
+                        (sensor, f"{freshness.REASON_EXTRACTION_ERROR}: {e}")
+                    )
                     # Continue with other sensors (don't fail entire step)
+
+            # Freshness (#26): one clock for this capture. Record before publishing
+            # so the state's attributes carry it. No-op for sensors not opted in.
+            capture_time = freshness.utcnow()
+            for sensor, _ in sensor_updates:
+                freshness_done.add(sensor.sensor_id)
+                if sensor.sensor_id in fallback_used:
+                    # Fallback is still published, but the screen gave nothing
+                    freshness.record_failure(
+                        sensor, freshness.REASON_FALLBACK, now=capture_time
+                    )
+                else:
+                    freshness.record_success(sensor, now=capture_time)
+            for sensor, reason in failed_reads:
+                freshness_done.add(sensor.sensor_id)
+                if freshness.record_failure(sensor, reason, now=capture_time):
+                    await self._persist_failed_read(sensor)
 
             # 4. Ensure MQTT discovery is published before state (auto-recreates deleted entities)
             if sensor_updates:
@@ -2693,7 +2727,7 @@ class FlowExecutor:
                 # 6. Persist captured sensor values to disk (fixes stale current_value issue)
                 for sensor, value in sensor_updates:
                     sensor.current_value = str(value) if value is not None else None
-                    sensor.last_updated = datetime.now(timezone.utc)
+                    sensor.last_updated = capture_time
                     self.sensor_manager.update_sensor(sensor)
                     logger.debug(f"  Persisted {sensor.friendly_name} = {value}")
 
@@ -2725,7 +2759,41 @@ class FlowExecutor:
 
         except Exception as e:
             logger.error(f"  Sensor capture failed: {e}", exc_info=True)
+            await self._record_capture_failures(
+                device_id,
+                [sid for sid in sensors_to_capture if sid not in freshness_done],
+                f"{freshness.REASON_CAPTURE_ERROR}: {e}",
+            )
             return False
+
+    async def _persist_failed_read(self, sensor) -> None:
+        """Save and publish freshness after a failed read (#26). State is not
+        published, so the last good value stays as it is."""
+        try:
+            self.sensor_manager.update_sensor(sensor)
+        except Exception as e:
+            logger.warning(f"  Could not save failed read for {sensor.sensor_id}: {e}")
+        try:
+            await self.mqtt_manager.publish_attributes(
+                sensor, sensor_attributes(sensor)
+            )
+        except Exception as e:
+            logger.debug(f"  Attribute publish for {sensor.sensor_id}: {e}")
+
+    async def _record_capture_failures(
+        self, device_id: str, sensor_ids, reason: str
+    ) -> None:
+        """Mark opted-in sensors failed when the whole capture failed (#26)."""
+        now = freshness.utcnow()
+        for sensor_id in sensor_ids or []:
+            try:
+                sensor = self.sensor_manager.get_sensor(device_id, sensor_id)
+                if not sensor:
+                    sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
+                if sensor and freshness.record_failure(sensor, reason, now=now):
+                    await self._persist_failed_read(sensor)
+            except Exception as e:
+                logger.debug(f"  Could not record failure for {sensor_id}: {e}")
 
     def _find_sensor_by_stable_id(self, current_device_id: str, sensor_id: str):
         """

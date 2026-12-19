@@ -15,6 +15,8 @@ Rules:
 import logging
 from typing import Iterable
 
+from core.sensors.freshness import freshness_attributes
+
 logger = logging.getLogger(__name__)
 
 
@@ -52,12 +54,15 @@ def sensor_attributes(sensor) -> dict:
     last_updated = getattr(sensor, "last_updated", None)
     source = getattr(sensor, "source", None)
     rule = getattr(sensor, "extraction_rule", None)
-    return {
+    attributes = {
         "last_updated": last_updated.isoformat() if last_updated else None,
         "source_element": source.element_resource_id if source else None,
         "extraction_method": rule.method if rule else None,
         "device_id": sensor.device_id,
     }
+    # Opt-in freshness metadata (#26); {} for other sensors
+    attributes.update(freshness_attributes(sensor))
+    return attributes
 
 
 async def republish_sensor_attributes(mqtt_manager, sensors: Iterable) -> int:
