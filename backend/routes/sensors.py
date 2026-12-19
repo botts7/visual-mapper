@@ -369,11 +369,18 @@ async def update_sensor(sensor: SensorDefinition):
         if validation_error:
             raise HTTPException(status_code=400, detail=validation_error)
 
+        stored = deps.sensor_manager.get_sensor(sensor.device_id, sensor.sensor_id)
         # Keep freshness opt-in and history (#26) when the editor sends a
         # sensor without them.
-        carry_over_state(
-            sensor, deps.sensor_manager.get_sensor(sensor.device_id, sensor.sensor_id)
-        )
+        carry_over_state(sensor, stored)
+        # The sensor editor rebuilds `source` without `anchored` (#27); keep
+        # the stored selector unless the request sent one (or an explicit null).
+        if (
+            stored
+            and getattr(stored.source, "anchored", None)
+            and "anchored" not in sensor.source.model_fields_set
+        ):
+            sensor.source.anchored = stored.source.anchored
 
         updated_sensor = deps.sensor_manager.update_sensor(sensor)
 

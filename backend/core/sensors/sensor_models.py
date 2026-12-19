@@ -12,6 +12,8 @@ from .freshness import SensorFreshness
 from datetime import datetime
 from enum import Enum
 
+from utils.anchored_selector import AnchoredSelector
+
 
 class ExtractionMethod(str, Enum):
     """Text extraction method"""
@@ -161,6 +163,9 @@ class SensorSource(BaseModel):
     element_resource_id: Optional[str] = None  # Android resource ID
     custom_bounds: Optional[ElementBounds] = None  # For manual selection
     screen_activity: Optional[str] = None  # Screen activity for context
+    # Read the value inside the container holding an anchor label (#27).
+    # When set, it replaces element matching for this sensor.
+    anchored: Optional[AnchoredSelector] = None
 
     @field_validator("custom_bounds", mode="before")
     @classmethod

@@ -14,6 +14,7 @@ from .text_extractor import TextExtractor
 from core.mqtt.mqtt_manager import MQTTManager
 from services.sensor_publish import sensor_attributes
 from . import freshness
+from utils import anchored_selector
 
 logger = logging.getLogger(__name__)
 
@@ -317,14 +318,28 @@ class SensorUpdater:
             # Extract value based on sensor source type
             if sensor.source.source_type == "element":
                 # Extract text from element
-                element = next(
-                    (
-                        el
-                        for el in ui_elements
-                        if el.get("resource_id") == sensor.source.element_resource_id
-                    ),
-                    None,
-                )
+                anchored = getattr(sensor.source, "anchored", None)
+                if anchored:
+                    # #27: never fall back to a resource_id guess
+                    resolved = anchored_selector.resolve(ui_elements or [], anchored)
+                    element = (
+                        {**resolved.element, "text": resolved.text}
+                        if resolved.found
+                        else None
+                    )
+                    if not resolved.found:
+                        logger.debug(
+                            f"[SensorUpdater] Anchored selector for {sensor.sensor_id}: {resolved.error}"
+                        )
+                else:
+                    element = next(
+                        (
+                            el
+                            for el in ui_elements
+                            if el.get("resource_id") == sensor.source.element_resource_id
+                        ),
+                        None,
+                    )
                 if not element:
                     # Use DEBUG level - this is expected when screen is off or app isn't on right screen
                     logger.debug(

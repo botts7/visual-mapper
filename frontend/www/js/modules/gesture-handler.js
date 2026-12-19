@@ -11,8 +11,8 @@
  * @module gesture-handler
  */
 
-import { showToast } from './toast.js?v=0.4.10';
-import { refreshAfterAction } from './stream-manager.js?v=0.4.10';
+import { showToast } from './toast.js?v=0.4.11';
+import { refreshAfterAction } from './stream-manager.js?v=0.4.11';
 
 // ==========================================
 // Utility Functions
