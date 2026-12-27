@@ -23,6 +23,7 @@ from utils.action_models import (
     DelayAction,
     MacroAction,
 )
+from utils.entry_file_store import EntryFileError, EntryFileStore
 from utils.error_handler import (
     VisualMapperError,
     logger,
@@ -44,6 +45,12 @@ class ActionManager:
         """
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(exist_ok=True)
+        self._store = EntryFileStore(
+            kind="action",
+            entry_model=ActionDefinition,
+            id_key="id",
+            name_path=("action", "name"),
+        )
         logger.info(f"ActionManager initialized with data_dir: {self.data_dir}")
 
     def _get_actions_file(self, device_id: str) -> Path:
@@ -51,28 +58,25 @@ class ActionManager:
         return self.data_dir / f"actions_{device_id}.json"
 
     def _load_actions(self, device_id: str) -> List[ActionDefinition]:
-        """Load actions from file"""
-        actions_file = self._get_actions_file(device_id)
+        """
+        Load a device's actions in order to change them
 
-        if not actions_file.exists():
-            return []
+        Raises:
+            EntryFileError: If the actions file cannot be read
+        """
+        return self._store.load(self._get_actions_file(device_id)).document
 
+    def _read_actions(self, actions_file: Path) -> List[ActionDefinition]:
+        """Actions of a file for read-only use; none if it cannot be read"""
         try:
-            with open(actions_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return [ActionDefinition(**action) for action in data]
-        except Exception as e:
-            logger.error(f"Error loading actions for device {device_id}: {e}")
-            return []
+            return self._store.load(actions_file).document
+        except EntryFileError:
+            return []  # Already logged by the store
 
     def _save_actions(self, device_id: str, actions: List[ActionDefinition]):
         """Save actions to file"""
-        actions_file = self._get_actions_file(device_id)
-
         try:
-            with open(actions_file, "w", encoding="utf-8") as f:
-                data = [action.dict() for action in actions]
-                json.dump(data, f, indent=2, default=str)
+            self._store.save(self._get_actions_file(device_id), actions)
             logger.info(f"Saved {len(actions)} actions for device {device_id}")
         except Exception as e:
             logger.error(f"Error saving actions for device {device_id}: {e}")
@@ -165,7 +169,7 @@ class ActionManager:
         Raises:
             ActionNotFoundError: If action not found
         """
-        actions = self._load_actions(device_id)
+        actions = self._read_actions(self._get_actions_file(device_id))
 
         for action in actions:
             if action.id == action_id:
@@ -188,7 +192,7 @@ class ActionManager:
         """
         if device_id:
             # First try direct file load (for network device_id)
-            actions_from_file = self._load_actions(device_id)
+            actions_from_file = self._read_actions(self._get_actions_file(device_id))
 
             # If we found actions in the direct file, return them
             if actions_from_file:
@@ -196,31 +200,17 @@ class ActionManager:
 
             # Otherwise, search all action files for actions matching stable_device_id
             # This handles queries with stable device ID (e.g., from Android app)
-            matching_actions = []
-            for actions_file in self.data_dir.glob("actions_*.json"):
-                try:
-                    with open(actions_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        file_actions = [ActionDefinition(**action) for action in data]
-                        # Check each action's stable_device_id
-                        for action in file_actions:
-                            if action.stable_device_id == device_id:
-                                matching_actions.append(action)
-                except Exception as e:
-                    logger.error(f"Error loading {actions_file}: {e}")
-
-            return matching_actions
+            return [
+                action
+                for actions_file in self.data_dir.glob("actions_*.json")
+                for action in self._read_actions(actions_file)
+                if action.stable_device_id == device_id
+            ]
 
         # Load from all device files (no device_id filter)
         all_actions = []
         for actions_file in self.data_dir.glob("actions_*.json"):
-            try:
-                with open(actions_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    all_actions.extend([ActionDefinition(**action) for action in data])
-            except Exception as e:
-                logger.error(f"Error loading {actions_file}: {e}")
-
+            all_actions.extend(self._read_actions(actions_file))
         return all_actions
 
     def update_action(
@@ -261,6 +251,7 @@ class ActionManager:
 
         Raises:
             ActionNotFoundError: If action not found
+            EntryFileError: If the device's actions file cannot be read
         """
         actions = self._load_actions(device_id)
 
@@ -310,6 +301,7 @@ class ActionManager:
 
         Raises:
             ActionNotFoundError: If action not found
+            EntryFileError: If the device's actions file cannot be read
         """
         actions = self._load_actions(device_id)
 
@@ -352,12 +344,12 @@ class ActionManager:
 
     def get_actions_by_tag(self, device_id: str, tag: str) -> List[ActionDefinition]:
         """Get all actions with a specific tag"""
-        actions = self._load_actions(device_id)
+        actions = self._read_actions(self._get_actions_file(device_id))
         return [a for a in actions if tag in a.tags]
 
     def get_enabled_actions(self, device_id: str) -> List[ActionDefinition]:
         """Get all enabled actions for a device"""
-        actions = self._load_actions(device_id)
+        actions = self._read_actions(self._get_actions_file(device_id))
         return [a for a in actions if a.action.enabled]
 
     def export_actions(self, device_id: str) -> str:

@@ -17,6 +17,12 @@ def write_bytes_atomic(path: Path, content: bytes) -> None:
 
     Raises OSError on failure, in which case path is untouched.
     """
+    if os.name == "nt" and ":" in path.name:
+        # Windows stores such a name as a stream inside another file, which
+        # cannot be moved into place. Affects development setups only.
+        path.write_bytes(content)
+        return
+
     # Leading dot: must not match globs such as sensors_*.json
     temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:

@@ -8,14 +8,40 @@ flows persist across wireless debugging port changes.
 
 import json
 import logging
-import os
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from pathlib import Path
 
-from .flow_models import SensorCollectionFlow, FlowList, FlowStep, sensor_to_simple_flow
+from .flow_file_cleanup import consolidate_flow_files
+from .flow_models import (
+    SensorCollectionFlow,
+    FlowList,
+    FlowStep,
+    last_run,
+    sensor_to_simple_flow,
+)
 from services.device_identity import get_device_identity_resolver
+from utils.entry_file_store import EntryFileError, EntryFileStore
 
 logger = logging.getLogger(__name__)
+
+FileVersion = Optional[Tuple[int, int, int]]
+
+
+class _CachedFlows(NamedTuple):
+    """A flow list and the state of the file it was read from or saved to"""
+
+    path: Path
+    version: FileVersion
+    flow_list: FlowList
+
+
+def _file_version(path: Path) -> FileVersion:
+    """Changes whenever the file does; None if there is no file"""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
 
 class FlowManager:
@@ -41,8 +67,18 @@ class FlowManager:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
-        # In-memory cache: device_id -> FlowList
-        self._flows: Dict[str, FlowList] = {}
+        # Reads and writes flow files
+        self._store = EntryFileStore(
+            kind="flow",
+            entry_model=SensorCollectionFlow,
+            id_key="flow_id",
+            name_path=("name",),
+            list_model=FlowList,
+            entries_key="flows",
+        )
+
+        # In-memory cache: device_id -> flows, reloaded when the file changes
+        self._flows: Dict[str, _CachedFlows] = {}
 
         # Template cache: template_id -> template data
         self._templates: Dict[str, Dict] = {}
@@ -89,54 +125,88 @@ class FlowManager:
         return self.storage_dir / f"flows_{safe_device_id}.json"
 
     def _load_flows(self, device_id: str) -> FlowList:
-        """Load flows from disk"""
+        """
+        Get a device's flows, from the cache unless the file changed since.
+
+        Raises:
+            EntryFileError: If the flow file cannot be read
+        """
         flow_file = self._get_flow_file(device_id)
+        version = _file_version(flow_file)
+        cached = self._flows.get(device_id)
+        if cached:
+            if cached.path == flow_file:
+                fresh = cached.version == version
+            else:
+                # The device got another file name (its stable ID became
+                # known). Keep its flows if nothing is stored there yet.
+                fresh = version is None
+            if fresh:
+                return cached.flow_list
 
-        if not flow_file.exists():
-            return FlowList(device_id=device_id, flows=[])
+        flow_list = self._store.load(flow_file, device_id).document
+        self._flows[device_id] = _CachedFlows(flow_file, version, flow_list)
+        return flow_list
 
+    def _read_flows(self, device_id: str) -> List[SensorCollectionFlow]:
+        """
+        Get a device's flows for read-only use.
+
+        If the file cannot be read these are the last known flows, or none.
+        """
         try:
-            with open(flow_file, "r") as f:
-                data = json.load(f)
-                return FlowList(**data)
-        except Exception as e:
-            logger.error(f"[FlowManager] Failed to load flows for {device_id}: {e}")
-            return FlowList(device_id=device_id, flows=[])
+            return self._load_flows(device_id).flows
+        except EntryFileError:  # Already logged by the store
+            cached = self._flows.get(device_id)
+            return cached.flow_list.flows if cached else []
 
-    def _save_flows(self, device_id: str, flow_list: FlowList):
-        """Save flows to disk"""
+    def _read_flow_file(self, flow_file: Path) -> List[SensorCollectionFlow]:
+        """Flows of a file for read-only use; none if it cannot be read"""
+        try:
+            return self._store.load(flow_file).document.flows
+        except EntryFileError:
+            return []  # Already logged by the store
+
+    def _save_flows(
+        self,
+        device_id: str,
+        flow_list: FlowList,
+        flows: List[SensorCollectionFlow],
+    ):
+        """
+        Save flow_list with the given flows, then cache the result.
+
+        flow_list itself is not changed, so after a failed save the cache
+        still matches the file.
+
+        Raises:
+            EntryFileError: If the current flow file cannot be read
+            OSError: If writing fails
+        """
         flow_file = self._get_flow_file(device_id)
+        flow_list = flow_list.model_copy(update={"flows": flows})
 
-        try:
-            # Ensure parent directory exists
-            flow_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(flow_file, "w") as f:
-                json.dump(flow_list.dict(), f, indent=2, default=str)
-            logger.info(
-                f"[FlowManager] Saved {len(flow_list.flows)} flows to {flow_file.absolute()}"
-            )
-        except Exception as e:
-            logger.error(f"[FlowManager] Failed to save flows for {device_id}: {e}")
+        flow_file.parent.mkdir(parents=True, exist_ok=True)
+        self._store.save(flow_file, flow_list)
+        self._flows[device_id] = _CachedFlows(
+            flow_file, _file_version(flow_file), flow_list
+        )
+        logger.info(f"[FlowManager] Saved {len(flows)} flows to {flow_file.absolute()}")
 
     def create_flow(self, flow: SensorCollectionFlow) -> bool:
         """Create a new flow"""
         try:
             # Load existing flows
-            if flow.device_id not in self._flows:
-                self._flows[flow.device_id] = self._load_flows(flow.device_id)
+            flow_list = self._load_flows(flow.device_id)
 
-            flow_list = self._flows[flow.device_id]
-
-            # Check for duplicate flow_id
-            if any(f.flow_id == flow.flow_id for f in flow_list.flows):
+            # Check for duplicate flow_id, also among entries that are invalid
+            stored = self._store.load(self._get_flow_file(flow.device_id))
+            if flow.flow_id in stored.ids | {f.flow_id for f in flow_list.flows}:
                 logger.error(f"[FlowManager] Flow {flow.flow_id} already exists")
                 return False
 
-            # Add flow
-            flow_list.flows.append(flow)
-
-            # Save
-            self._save_flows(flow.device_id, flow_list)
+            # Add flow and save
+            self._save_flows(flow.device_id, flow_list, [*flow_list.flows, flow])
 
             logger.info(
                 f"[FlowManager] Created flow {flow.flow_id} for {flow.device_id}"
@@ -149,11 +219,8 @@ class FlowManager:
 
     def get_flow(self, device_id: str, flow_id: str) -> Optional[SensorCollectionFlow]:
         """Get a specific flow"""
-        if device_id not in self._flows:
-            self._flows[device_id] = self._load_flows(device_id)
-
-        flow_list = self._flows[device_id]
-        return next((f for f in flow_list.flows if f.flow_id == flow_id), None)
+        flows = self._read_flows(device_id)
+        return next((f for f in flows if f.flow_id == flow_id), None)
 
     def get_device_flows(self, device_id: str) -> List[SensorCollectionFlow]:
         """
@@ -163,10 +230,7 @@ class FlowManager:
         This allows Android companion app to query using stable ID across IP/port changes.
         """
         # First try direct file load (for network device_id)
-        if device_id not in self._flows:
-            self._flows[device_id] = self._load_flows(device_id)
-
-        flows_from_file = self._flows[device_id].flows
+        flows_from_file = self._read_flows(device_id)
 
         # If we found flows in the direct file, return them
         if flows_from_file:
@@ -174,20 +238,12 @@ class FlowManager:
 
         # Otherwise, search all flow files for flows matching stable_device_id
         # This handles queries with stable device ID (e.g., from Android app)
-        matching_flows = []
-        for flow_file in self.storage_dir.glob("flows_*.json"):
-            try:
-                with open(flow_file, "r") as f:
-                    data = json.load(f)
-                    flow_list = FlowList(**data)
-                    # Check each flow's stable_device_id
-                    for flow in flow_list.flows:
-                        if flow.stable_device_id == device_id:
-                            matching_flows.append(flow)
-            except Exception as e:
-                logger.error(f"[FlowManager] Failed to load {flow_file}: {e}")
-
-        return matching_flows
+        return [
+            flow
+            for flow_file in self.storage_dir.glob("flows_*.json")
+            for flow in self._read_flow_file(flow_file)
+            if flow.stable_device_id == device_id
+        ]
 
     def get_all_flows(self) -> List[SensorCollectionFlow]:
         """
@@ -205,50 +261,28 @@ class FlowManager:
 
         # Get all device flow files
         for flow_file in self.storage_dir.glob("flows_*.json"):
-            try:
-                with open(flow_file, "r") as f:
-                    data = json.load(f)
-                    flow_list = FlowList(**data)
-                    for flow in flow_list.flows:
-                        existing = flows_by_id.get(flow.flow_id)
-                        if existing is None:
-                            # First time seeing this flow_id
-                            flows_by_id[flow.flow_id] = flow
-                        else:
-                            # Duplicate flow_id - keep the one with more recent execution
-                            # or higher execution count
-                            new_exec_time = flow.last_executed or ""
-                            existing_exec_time = existing.last_executed or ""
-                            new_exec_count = flow.execution_count or 0
-                            existing_exec_count = existing.execution_count or 0
-
-                            if new_exec_time > existing_exec_time or (
-                                new_exec_time == existing_exec_time
-                                and new_exec_count > existing_exec_count
-                            ):
-                                logger.debug(
-                                    f"[FlowManager] Dedup: replacing {flow.flow_id} "
-                                    f"(device {existing.device_id} -> {flow.device_id})"
-                                )
-                                flows_by_id[flow.flow_id] = flow
-            except Exception as e:
-                logger.error(f"[FlowManager] Failed to load {flow_file}: {e}")
+            for flow in self._read_flow_file(flow_file):
+                existing = flows_by_id.get(flow.flow_id)
+                if existing is None or last_run(flow) > last_run(existing):
+                    flows_by_id[flow.flow_id] = flow
 
         return list(flows_by_id.values())
+
+    def consolidate_duplicate_files(self) -> Dict[str, Any]:
+        """Merge flow files left behind by port changes, see flow_file_cleanup"""
+        return consolidate_flow_files(self.storage_dir, self._store)
 
     def update_flow(self, flow: SensorCollectionFlow) -> bool:
         """Update an existing flow"""
         try:
-            if flow.device_id not in self._flows:
-                self._flows[flow.device_id] = self._load_flows(flow.device_id)
-
-            flow_list = self._flows[flow.device_id]
+            flow_list = self._load_flows(flow.device_id)
 
             # Find and replace
             for i, f in enumerate(flow_list.flows):
                 if f.flow_id == flow.flow_id:
-                    flow_list.flows[i] = flow
-                    self._save_flows(flow.device_id, flow_list)
+                    flows = [*flow_list.flows]
+                    flows[i] = flow
+                    self._save_flows(flow.device_id, flow_list, flows)
                     logger.info(f"[FlowManager] Updated flow {flow.flow_id}")
                     return True
 
@@ -262,20 +296,16 @@ class FlowManager:
     def delete_flow(self, device_id: str, flow_id: str) -> bool:
         """Delete a flow"""
         try:
-            if device_id not in self._flows:
-                self._flows[device_id] = self._load_flows(device_id)
-
-            flow_list = self._flows[device_id]
+            flow_list = self._load_flows(device_id)
 
             # Remove flow
-            initial_count = len(flow_list.flows)
-            flow_list.flows = [f for f in flow_list.flows if f.flow_id != flow_id]
+            flows = [f for f in flow_list.flows if f.flow_id != flow_id]
 
-            if len(flow_list.flows) == initial_count:
+            if len(flows) == len(flow_list.flows):
                 logger.error(f"[FlowManager] Flow {flow_id} not found")
                 return False
 
-            self._save_flows(device_id, flow_list)
+            self._save_flows(device_id, flow_list, flows)
             logger.info(f"[FlowManager] Deleted flow {flow_id}")
             return True
 
@@ -499,11 +529,13 @@ class FlowManager:
             return None
 
     def export_flows(self, device_id: str) -> Dict:
-        """Export all flows for backup/sharing"""
-        if device_id not in self._flows:
-            self._flows[device_id] = self._load_flows(device_id)
+        """
+        Export all flows for backup/sharing
 
-        return self._flows[device_id].dict()
+        Raises:
+            EntryFileError: If the flow file cannot be read
+        """
+        return self._load_flows(device_id).model_dump()
 
     def import_flows(self, device_id: str, data: Dict) -> bool:
         """Import flows from backup/sharing"""
@@ -517,9 +549,8 @@ class FlowManager:
                 )
                 flow_list.device_id = device_id
 
-            # Save
-            self._flows[device_id] = flow_list
-            self._save_flows(device_id, flow_list)
+            # Save (existing entries that are invalid are kept)
+            self._save_flows(device_id, flow_list, flow_list.flows)
 
             logger.info(
                 f"[FlowManager] Imported {len(flow_list.flows)} flows for {device_id}"

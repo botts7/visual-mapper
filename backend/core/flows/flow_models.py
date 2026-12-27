@@ -3,7 +3,7 @@ Visual Mapper - Flow Models (Phase 8)
 Advanced sensor collection flows for efficient multi-sensor capture
 """
 
-from typing import Optional, List, Dict, Any, Literal
+from typing import Optional, List, Dict, Any, Literal, Tuple
 from pydantic import BaseModel, Field, ConfigDict
 from datetime import datetime
 
@@ -385,6 +385,12 @@ class FlowList(BaseModel):
     flows: List[SensorCollectionFlow] = []
     version: str = "0.0.40"
     last_modified: datetime = Field(default_factory=datetime.now)
+
+
+def last_run(flow: SensorCollectionFlow) -> Tuple[float, int]:
+    """Sort key to find the most recently used copy of a flow"""
+    executed = flow.last_executed
+    return executed.timestamp() if executed else 0.0, flow.execution_count
 
 
 # Simple mode: Auto-generate flow from sensor navigation config

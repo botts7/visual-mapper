@@ -14,7 +14,7 @@
  * @module OnboardingWizard
  */
 
-import DeviceSecurityUI from './device-security.js?v=0.4.10';
+import DeviceSecurityUI from './device-security.js?v=0.4.11';
 
 class OnboardingWizard {
     constructor() {
