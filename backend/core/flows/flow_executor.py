@@ -2542,7 +2542,6 @@ class FlowExecutor:
             # Only process sensors that need updating (filtered by interval above)
             sensor_updates = []  # List of (sensor, value) tuples for batch publishing
             failed_reads = []  # (sensor, reason) for freshness tracking (#26)
-            fallback_used = set()  # published a fallback, but the read failed
             cached_count = 0
             empty_count = 0  # Element found but extraction yielded nothing usable
             interval_skipped_count = len(step.sensor_ids) - len(sensors_to_capture)
@@ -2611,8 +2610,9 @@ class FlowExecutor:
                     raw_text = match.element.get("text", "") if match.element else ""
                     if anchored and match.element and not raw_text:
                         raw_text = anchored_selector.element_text(match.element)
+                    used_fallback = False
                     if raw_text:
-                        value = self.text_extractor.extract(
+                        value, used_fallback = self.text_extractor.extract_outcome(
                             raw_text, sensor.extraction_rule
                         )
                     else:
@@ -2624,7 +2624,7 @@ class FlowExecutor:
                             if sensor.extraction_rule
                             else None
                         )
-                        fallback_used.add(sensor_id)
+                        used_fallback = value is not None
 
                     # Empty/missing extraction is a failed capture, not a value.
                     # Keep last good current_value + last_updated, don't cache,
@@ -2639,6 +2639,17 @@ class FlowExecutor:
                         )
                         empty_count += 1
                         failed_reads.append((sensor, freshness.REASON_EMPTY))
+                        continue
+
+                    # Tracked sensors (#26): a fallback is a failed read. Keep
+                    # the last good value; publishing it would look like data.
+                    if used_fallback and freshness.is_tracked(sensor):
+                        logger.warning(
+                            f"  Only the fallback was available for "
+                            f"{sensor.friendly_name}, keeping last value"
+                        )
+                        empty_count += 1
+                        failed_reads.append((sensor, freshness.REASON_FALLBACK))
                         continue
 
                     # Store in result and session cache
@@ -2702,15 +2713,9 @@ class FlowExecutor:
             # Freshness (#26): one clock for this capture. Record before publishing
             # so the state's attributes carry it. No-op for sensors not opted in.
             capture_time = freshness.utcnow()
-            for sensor, _ in sensor_updates:
+            for sensor, value in sensor_updates:
                 freshness_done.add(sensor.sensor_id)
-                if sensor.sensor_id in fallback_used:
-                    # Fallback is still published, but the screen gave nothing
-                    freshness.record_failure(
-                        sensor, freshness.REASON_FALLBACK, now=capture_time
-                    )
-                else:
-                    freshness.record_success(sensor, now=capture_time)
+                freshness.record_success(sensor, now=capture_time, value=value)
             for sensor, reason in failed_reads:
                 freshness_done.add(sensor.sensor_id)
                 if freshness.record_failure(sensor, reason, now=capture_time):

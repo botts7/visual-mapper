@@ -67,6 +67,7 @@ def vm(monkeypatch):
             models=importlib.import_module(f"{package.__name__}.flow_models"),
             sel=importlib.import_module("utils.anchored_selector"),
             sensors=importlib.import_module("core.sensors.sensor_models"),
+            extractor=importlib.import_module("core.sensors.text_extractor"),
             finder=importlib.import_module("utils.element_finder"),
         )
 
@@ -188,7 +189,7 @@ def capture(vm, sensors, ui):
     ex.element_finder = SimpleNamespace(
         find_element=Mock(side_effect=AssertionError("anchored sensors skip the finder"))
     )
-    ex.text_extractor = SimpleNamespace(extract=lambda text, _rule: text)
+    ex.text_extractor = vm.extractor.TextExtractor()
     ex.mqtt_manager = SimpleNamespace(
         publish_discovery=AsyncMock(),
         publish_state_batch=AsyncMock(
@@ -305,3 +306,43 @@ def test_anchor_repeated_on_ancestor_does_not_widen_container(vm):
 def test_legacy_element_without_text_or_class_still_passes(vm):
     ok, _ = validate(vm, seat_overview(), validation_element={"resource_id": "com.app:id/x"})
     assert ok is True
+
+
+# ---------- value_pattern: number node missing, unit still there ----------
+
+
+def unit_only_overview():
+    """The reporter's layout with the range number gone: "%" precedes "km"."""
+    ui = [e for e in seat_overview() if e["path"] not in ("0/1/4", "0/1/5")]
+    return ui + [node("0/1/4", "km")]
+
+
+def test_unit_before_the_marker_is_rejected_by_value_pattern(vm):
+    args = dict(anchor_text="Laden", before_text="km")
+    assert resolve(vm, unit_only_overview(), **args).text == "%"  # without a pattern
+    result = resolve(vm, unit_only_overview(), value_pattern=r"[0-9.,]+", **args)
+    assert not result.found and result.error == "value_pattern_mismatch"
+
+
+def test_value_pattern_must_match_the_whole_text(vm):
+    args = dict(anchor_text="Laden", before_text="km")
+    assert resolve(vm, seat_overview(), value_pattern=r"\d+", **args).text == "135"
+    assert not resolve(vm, seat_overview(), value_pattern=r"\d", **args).found
+
+
+def test_invalid_value_pattern_is_refused(vm):
+    with pytest.raises(ValueError):
+        vm.sel.AnchoredSelector(anchor_text="Laden", before_text="km", value_pattern="[")
+
+
+def test_value_pattern_keeps_last_range_with_exact_extraction(vm):
+    rng = sensor(vm, "range", "km")
+    rng.source.anchored.value_pattern = r"[0-9.,]+"
+    rng.track_freshness = True
+    rng.current_value = "135"
+    soc = sensor(vm, "soc", "%")
+    with patch.object(vm.executor.FlowExecutor, "_persist_failed_read", AsyncMock()):
+        ok, captured = capture(vm, [soc, rng], unit_only_overview())
+    assert ok and captured == {"soc": "57"}
+    assert rng.current_value == "135"
+    assert rng.freshness.capture_status == "failed"

@@ -13,6 +13,7 @@ saved by the real SensorManager so a "restart" is a fresh load from disk:
 import asyncio
 import importlib
 import io
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,12 +44,14 @@ def env(monkeypatch, tmp_path):
         sensor_models = importlib.import_module("core.sensors.sensor_models")
         sensor_manager = importlib.import_module("core.sensors.sensor_manager")
         publish = importlib.import_module("services.sensor_publish")
+        extractor = importlib.import_module("core.sensors.text_extractor")
         yield SimpleNamespace(
             executor=executor,
             models=models,
             freshness=freshness,
             sensor_models=sensor_models,
             publish=publish,
+            extractor=extractor.TextExtractor(),
             data_dir=tmp_path,
             new_manager=lambda: sensor_manager.SensorManager(str(tmp_path)),
             monkeypatch=monkeypatch,
@@ -103,9 +106,7 @@ def capture(env, when, texts, manager=None, screenshot=True):
     )
     ex.sensor_manager = manager
     ex.element_finder = SimpleNamespace(find_element=find_element)
-    ex.text_extractor = SimpleNamespace(
-        extract=lambda text, _rule: text.split()[0] if text.strip() else ""
-    )
+    ex.text_extractor = env.extractor
     ex.mqtt_manager = SimpleNamespace(
         publish_discovery=AsyncMock(),
         publish_state_batch=AsyncMock(
@@ -307,18 +308,42 @@ def test_editor_can_switch_tracking_off(env):
     assert incoming.track_freshness is False
 
 
-def test_fallback_is_published_but_not_a_successful_read(env):
-    manager = env.new_manager()
+@pytest.mark.parametrize("text", ["", "%"], ids=["no text", "unit only"])
+def test_tracked_fallback_is_a_failed_read_and_not_published(env, text):
     sensor = make_sensor(env)
-    sensor.extraction_rule.fallback_value = "unknown"
-    manager.create_sensor(sensor)
+    sensor.extraction_rule.fallback_value = "0"
+    env.new_manager().create_sensor(sensor)
     capture(env, at("10:04"), {"soc": "57 %"})
-    run = capture(env, at("10:19"), {"soc": ""})
-    assert run.published == {"soc": "unknown"}  # unchanged behaviour
+    run = capture(env, at("10:19"), {"soc": text})
+    assert run.ok is False  # nothing captured, same as an empty read
+    assert run.published == {}
     s = load(env)
+    assert s.current_value == "57" and s.last_updated == at("10:04")
     assert s.freshness.capture_status == "failed"
     assert s.freshness.failure_reason == "fallback_used"
     assert s.freshness.last_success == at("10:04")
+    assert s.freshness.confirmed_value == "57"
+    assert s.freshness.consecutive_failures == 1
+
+
+def test_real_zero_equal_to_the_fallback_is_a_successful_read(env):
+    sensor = make_sensor(env)
+    sensor.extraction_rule.fallback_value = "0"
+    env.new_manager().create_sensor(sensor)
+    run = capture(env, at("10:04"), {"soc": "0 %"})
+    assert run.published == {"soc": "0"}
+    f = load(env).freshness
+    assert (f.capture_status, f.confirmed_value) == ("ok", "0")
+
+
+@pytest.mark.parametrize("text", ["", "%"], ids=["no text", "unit only"])
+def test_untracked_fallback_is_still_published(env, text):
+    sensor = make_sensor(env, track=False)
+    sensor.extraction_rule.fallback_value = "0"
+    env.new_manager().create_sensor(sensor)
+    run = capture(env, at("10:04"), {"soc": text})
+    assert run.ok and run.published == {"soc": "0"}
+    assert load(env).current_value == "0"
 
 
 def test_late_error_does_not_relabel_handled_sensors(env):
@@ -342,3 +367,134 @@ def test_late_error_does_not_relabel_handled_sensors(env):
     r = load(env, "range")
     assert r.freshness.consecutive_failures == 1
     assert r.freshness.failure_reason == "element_not_found"
+
+
+# ---------- extractor reports the fallback ----------
+
+
+@pytest.mark.parametrize(
+    "text, rule, expected",
+    [
+        ("%", {"method": "numeric", "fallback_value": "0"}, ("0", True)),
+        ("0", {"method": "numeric", "fallback_value": "0"}, ("0", False)),
+        ("%", {"method": "numeric"}, (None, False)),
+        ("", {"method": "exact", "fallback_value": "x"}, ("x", True)),
+        ("ab", {"method": "regex", "regex_pattern": "[", "fallback_value": "x"}, ("x", True)),
+        ("ab", {"pipeline": [{"method": "numeric"}], "fallback_value": "x"}, ("x", True)),
+        ("a 5", {"pipeline": [{"method": "numeric"}], "fallback_value": "5"}, ("5", False)),
+        ("ab", {"pipeline": [{"method": "nope"}], "fallback_value": "x"}, ("x", True)),
+    ],
+)
+def test_extractor_says_when_it_used_the_fallback(env, text, rule, expected):
+    rule = env.sensor_models.TextExtractionRule(**{"method": "exact", **rule})
+    assert tuple(env.extractor.extract_outcome(text, rule)) == expected
+    assert env.extractor.extract(text, rule) == expected[0]
+
+
+# ---------- older updater ----------
+
+
+def run_updater(env, sensor, text):
+    updater_module = importlib.import_module("core.sensors.sensor_updater")
+    updater = object.__new__(updater_module.SensorUpdater)
+    updater.sensor_manager = SimpleNamespace(update_sensor=lambda _s: None)
+    updater.text_extractor = env.extractor
+    updater.mqtt_manager = SimpleNamespace(
+        publish_sensor_update=AsyncMock(), publish_attributes=AsyncMock()
+    )
+    elements = [] if text is None else [{"resource_id": "id/soc", "text": text}]
+    asyncio.run(updater._update_sensor(sensor, b"", elements))
+    return updater.mqtt_manager
+
+
+@pytest.mark.parametrize("text", [None, "", "%"], ids=["missing", "no text", "unit only"])
+@pytest.mark.parametrize("track", [True, False])
+def test_updater_fallback(env, text, track):
+    sensor = make_sensor(env, track=track)
+    sensor.source.element_resource_id = "id/soc"
+    sensor.extraction_rule.fallback_value = "0"
+    run_updater(env, sensor, "57 %")
+    mqtt = run_updater(env, sensor, text)
+    if track:
+        mqtt.publish_sensor_update.assert_not_awaited()
+        assert sensor.current_value == "57"
+        assert sensor.freshness.failure_reason == "fallback_used"
+        assert sensor.freshness.confirmed_value == "57"
+    else:
+        assert mqtt.publish_sensor_update.await_args.args[1] == "0"
+        assert sensor.current_value == "0" and sensor.freshness is None
+
+
+# ---------- confirmed_value matches the state topic ----------
+
+
+def real_mqtt_manager(env):
+    """The real MQTTManager publishing to a mock client."""
+    mm = importlib.import_module("core.mqtt.mqtt_manager")
+    env.monkeypatch.setattr(mm, "IS_WINDOWS", False)
+    manager = object.__new__(mm.MQTTManager)
+    manager._connected = True
+    manager.client = SimpleNamespace(publish=AsyncMock())
+    manager._get_state_topic = lambda _s: "state"
+    manager._get_attributes_topic = lambda _s: "attributes"
+    return manager
+
+
+def publish_for_real(env, sensor, value):
+    """Run the real publish_state_batch and return [(kind, payload), ...]."""
+    manager = real_mqtt_manager(env)
+    asyncio.run(manager.publish_state_batch([(sensor, value)]))
+    return [
+        (c.args[0], json.loads(c.args[1]) if c.args[0] == "attributes" else c.args[1])
+        for c in manager.client.publish.await_args_list
+    ]
+
+
+@pytest.mark.parametrize(
+    "sensor_type, value, payload",
+    [("sensor", "61", "61"), ("binary_sensor", "yes", "ON"), ("binary_sensor", "0", "OFF")],
+)
+def test_confirmed_value_equals_published_state(env, sensor_type, value, payload):
+    sensor = make_sensor(env)
+    sensor.sensor_type = sensor_type
+    env.freshness.record_success(sensor, now=at("10:04"), value=value)
+    messages = dict(publish_for_real(env, sensor, value))
+    assert messages["state"] == payload
+    assert messages["attributes"]["confirmed_value"] == payload
+
+    # The single-sensor publish (startup, API, older updater) sends the same
+    manager = real_mqtt_manager(env)
+    assert asyncio.run(manager.publish_state(sensor, value))
+    assert manager.client.publish.await_args.args[:2] == ("state", payload)
+
+
+@pytest.mark.parametrize("flip", [False, True], ids=["state first", "attributes first"])
+def test_consumer_holds_the_old_value_until_state_and_attributes_agree(env, flip):
+    """The reporter's case: 60 is accepted, then 61 arrives on two topics."""
+    sensor = make_sensor(env)
+    env.freshness.record_success(sensor, now=at("10:04"), value="60")
+    seen = dict(publish_for_real(env, sensor, "60"))
+
+    def accepted():
+        a = seen["attributes"]
+        if a["capture_status"] == "ok" and a["confirmed_value"] == seen["state"]:
+            return seen["state"]
+        return None  # a consumer keeps what it had
+
+    assert accepted() == "60"
+    env.freshness.record_success(sensor, now=at("10:19"), value="61")
+    messages = publish_for_real(env, sensor, "61")
+    for step, (topic, payload) in enumerate(messages[::-1] if flip else messages):
+        seen[topic] = payload
+        assert accepted() == (None if step == 0 else "61")
+
+    env.freshness.record_failure(sensor, "element_not_found", now=at("10:34"))
+    attributes = env.publish.sensor_attributes(sensor)
+    assert attributes["confirmed_value"] == "61"
+    assert attributes["capture_status"] == "failed"
+
+
+def test_untracked_sensor_has_no_confirmed_value(env):
+    sensor = make_sensor(env, track=False)
+    env.freshness.record_success(sensor, now=at("10:04"), value="60")
+    assert "confirmed_value" not in dict(publish_for_real(env, sensor, "60"))["attributes"]

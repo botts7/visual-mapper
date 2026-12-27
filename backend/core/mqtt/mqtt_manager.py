@@ -19,6 +19,7 @@ from core.sensors.sensor_models import (
     SensorStateUpdate,
 )
 from core.sensors.freshness import freshness_attributes
+from core.sensors.state_payload import to_state_payload
 from utils.version import APP_VERSION
 
 # Import ActionDefinition for action discovery
@@ -562,28 +563,7 @@ class MQTTManager:
         try:
             state_topic = self._get_state_topic(sensor)
 
-            # Convert binary sensor values to ON/OFF format
-            if sensor.sensor_type == "binary_sensor":
-                # Convert common truthy/falsy values to ON/OFF
-                logger.debug(
-                    f"[MQTTManager] Binary sensor value before conversion: {value!r} (type: {type(value).__name__})"
-                )
-                value_str = str(value) if value is not None else ""
-                if (
-                    value is None
-                    or value_str == ""
-                    or value_str == "None"
-                    or value_str == "null"
-                ):
-                    value = "OFF"
-                    logger.debug(f"[MQTTManager] Converted to OFF (null/empty)")
-                elif value_str.lower() in ("0", "false", "off", "no"):
-                    value = "OFF"
-                    logger.debug(f"[MQTTManager] Converted to OFF (falsy)")
-                else:
-                    value = "ON"
-                    logger.debug(f"[MQTTManager] Converted to ON (truthy)")
-                logger.info(f"[MQTTManager] Binary sensor final value: {value}")
+            value = to_state_payload(sensor, value)  # binary sensors: ON/OFF
 
             if IS_WINDOWS:
                 result = self.client.publish(state_topic, value, retain=True)
@@ -682,20 +662,7 @@ class MQTTManager:
                 try:
                     state_topic = self._get_state_topic(sensor)
 
-                    # Convert binary sensor values to ON/OFF format
-                    if sensor.sensor_type == "binary_sensor":
-                        value_str = str(value) if value is not None else ""
-                        if (
-                            value is None
-                            or value_str == ""
-                            or value_str == "None"
-                            or value_str == "null"
-                        ):
-                            value = "OFF"
-                        elif value_str.lower() in ("0", "false", "off", "no"):
-                            value = "OFF"
-                        else:
-                            value = "ON"
+                    value = to_state_payload(sensor, value)  # binary: ON/OFF
 
                     # Publish using QoS 0 for speed (fire and forget)
                     # Use retain=True so values persist across MQTT reconnects

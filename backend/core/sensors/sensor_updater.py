@@ -373,7 +373,10 @@ class SensorUpdater:
                     else:
                         # Apply extraction rules (only to real text; before, an
                         # empty element overwrote the fallback with extract(""))
-                        extracted_value = self.text_extractor.extract(
+                        (
+                            extracted_value,
+                            used_fallback,
+                        ) = self.text_extractor.extract_outcome(
                             source_text, sensor.extraction_rule
                         )
                         if extracted_value is None or (
@@ -391,13 +394,14 @@ class SensorUpdater:
                 )
                 return
 
+            # Tracked sensors (#26): a fallback is a failed read, not published
+            if used_fallback and freshness.is_tracked(sensor):
+                await self._record_failed_read(sensor, freshness.REASON_FALLBACK)
+                return
+
             # Publish to MQTT
             capture_time = freshness.utcnow()
-            # No-ops unless opted in. A fallback is published but is not a read.
-            if used_fallback:
-                freshness.record_failure(sensor, freshness.REASON_FALLBACK, now=capture_time)
-            else:
-                freshness.record_success(sensor, now=capture_time)
+            freshness.record_success(sensor, now=capture_time, value=extracted_value)
             attributes = {
                 "last_updated": datetime.now().isoformat(),
                 "source_element": sensor.source.element_resource_id,

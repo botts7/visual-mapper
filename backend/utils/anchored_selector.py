@@ -15,12 +15,16 @@ and the value is the sibling immediately before the marker: "135". The weekly
 "999 km" is outside the container and never considered.
 
 Fails instead of guessing: no anchor, no marker or no value gives an error,
-and more than one distinct candidate gives "ambiguous".
+and more than one distinct candidate gives "ambiguous". If the number node is
+missing but its unit is not, the node before "km" can be another unit ("%").
+Set value_pattern (e.g. "[0-9.,]+") to reject such a node: the whole text of the
+value node must match it.
 
 UI elements are the dicts from ADBBridge.get_ui_elements(): "path" like
 "0/2/1", "parent_path", "sibling_index", "text", "content_desc".
 """
 
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +45,9 @@ class AnchoredSelector(BaseModel):
     after_text: Optional[str] = Field(
         None, description="Value is the sibling immediately after this node (e.g. a label)"
     )
+    value_pattern: Optional[str] = Field(
+        None, min_length=1, description="Regex the whole value text must match"
+    )
 
     @model_validator(mode="after")
     def _one_marker(self):
@@ -48,13 +55,18 @@ class AnchoredSelector(BaseModel):
             raise ValueError("set exactly one of before_text or after_text")
         if self.anchor_match not in ("exact", "contains"):
             raise ValueError("anchor_match must be 'exact' or 'contains'")
+        if self.value_pattern:
+            try:
+                re.compile(self.value_pattern)
+            except re.error as e:
+                raise ValueError(f"value_pattern is not a valid regex: {e}") from e
         return self
 
 
 @dataclass
 class AnchoredResult:
     element: Optional[Dict[str, Any]] = None
-    error: Optional[str] = None  # anchor_not_found | marker_not_found | value_not_found | ambiguous
+    error: Optional[str] = None  # see resolve()
 
     @property
     def found(self) -> bool:
@@ -107,6 +119,8 @@ def _inside(element: Dict[str, Any], container: str) -> bool:
 
 
 def resolve(ui_elements: List[Dict[str, Any]], selector: AnchoredSelector) -> AnchoredResult:
+    """Errors: anchor_not_found, marker_not_found, value_not_found,
+    value_pattern_mismatch (only nodes failing value_pattern), ambiguous."""
     anchors = [
         e for e in ui_elements if _matches(e, selector.anchor_text, selector.anchor_match)
     ]
@@ -144,6 +158,7 @@ def resolve(ui_elements: List[Dict[str, Any]], selector: AnchoredSelector) -> An
     }
 
     markers_seen = False
+    pattern_rejected = False
     candidates: Dict[Any, Dict[str, Any]] = {}
     for container in containers:
         for marker in ui_elements:
@@ -156,13 +171,20 @@ def resolve(ui_elements: List[Dict[str, Any]], selector: AnchoredSelector) -> An
             value = by_position.get((marker.get("parent_path"), index + offset))
             if value is None or not element_text(value):
                 continue
+            if selector.value_pattern and not re.fullmatch(
+                selector.value_pattern, element_text(value)
+            ):
+                pattern_rejected = True
+                continue
             key = value.get("path") or id(value)
             candidates[key] = value
 
     if not markers_seen:
         return AnchoredResult(error="marker_not_found")
     if not candidates:
-        return AnchoredResult(error="value_not_found")
+        return AnchoredResult(
+            error="value_pattern_mismatch" if pattern_rejected else "value_not_found"
+        )
     if len(candidates) > 1:
         return AnchoredResult(error="ambiguous")
     return AnchoredResult(element=next(iter(candidates.values())))

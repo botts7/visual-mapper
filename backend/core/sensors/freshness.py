@@ -13,6 +13,16 @@ Opt-in per sensor (SensorDefinition.track_freshness). Keeps three times apart:
 
 On a failed read the last good value and its timestamps stay as they are; only
 last_attempt, capture_status, failure_reason and consecutive_failures change.
+A configured fallback_value is a failed read too: for opted-in sensors it is not
+published, so a real 0 and a fallback 0 can be told apart.
+
+confirmed_value is the state payload of the last successful read. HA receives
+state and attributes on separate topics, so a consumer can trust a reading only
+once the state equals confirmed_value. If the state publish was lost (broker
+down), the two differ until the next successful read, so the consumer holds.
+It is the MQTT payload: HA shows binary ON/OFF as on/off, and a unit conversion
+set in HA (km to mi) makes the shown state differ from it.
+
 Scheduling does not use any of this; it keeps using sensor.last_updated.
 """
 
@@ -20,6 +30,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from pydantic import BaseModel
+
+from .state_payload import to_state_payload
 
 CAPTURE_OK = "ok"
 CAPTURE_FAILED = "failed"
@@ -29,7 +41,7 @@ REASON_NOT_FOUND = "element_not_found"
 REASON_EMPTY = "empty_value"
 REASON_EXTRACTION_ERROR = "extraction_error"
 REASON_CAPTURE_ERROR = "capture_error"
-REASON_FALLBACK = "fallback_used"  # fallback_value published; the read itself failed
+REASON_FALLBACK = "fallback_used"  # only the fallback_value was available
 
 MAX_REASON_LENGTH = 120
 
@@ -40,6 +52,7 @@ class SensorFreshness(BaseModel):
     last_attempt: Optional[datetime] = None
     last_success: Optional[datetime] = None
     source_time: Optional[datetime] = None
+    confirmed_value: Optional[str] = None  # state payload of last_success
     capture_status: Optional[str] = None  # "ok" | "failed" | None (never tried)
     failure_reason: Optional[str] = None
     consecutive_failures: int = 0
@@ -69,11 +82,15 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def record_success(
-    sensor, now: Optional[datetime] = None, source_time: Optional[datetime] = None
+    sensor,
+    now: Optional[datetime] = None,
+    source_time: Optional[datetime] = None,
+    value: Any = None,
 ) -> bool:
     """
     Record a usable read. source_time is optional evidence from the source;
-    without it the stored source_time is left as it was.
+    without it the stored source_time is left as it was. value is what was read;
+    without it confirmed_value is left as it was.
 
     Returns False (and does nothing) for sensors that have not opted in.
     """
@@ -85,6 +102,8 @@ def record_success(
     state.last_success = now
     if source_time is not None:
         state.source_time = _as_utc(source_time)
+    if value is not None:
+        state.confirmed_value = str(to_state_payload(sensor, value))
     state.capture_status = CAPTURE_OK
     state.failure_reason = None
     state.consecutive_failures = 0
@@ -121,6 +140,7 @@ def freshness_attributes(sensor) -> Dict[str, Any]:
         "last_attempt": _iso(state.last_attempt),
         "last_success": _iso(state.last_success),
         "source_time": _iso(state.source_time),
+        "confirmed_value": state.confirmed_value,
         "capture_status": state.capture_status,
         "failure_reason": state.failure_reason,
         "consecutive_failures": state.consecutive_failures,
