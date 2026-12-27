@@ -287,6 +287,7 @@ async def export_flow(
     try:
         flow = service.get_flow(device_id, flow_id)
         return {
+            "export_type": "single_flow",
             "flow_id": flow_id,
             "flow_name": flow.get("name"),
             "device_id": device_id,

@@ -538,28 +538,52 @@ class FlowManager:
         return self._load_flows(device_id).model_dump()
 
     def import_flows(self, device_id: str, data: Dict) -> bool:
-        """Import flows from backup/sharing"""
-        try:
-            flow_list = FlowList(**data)
+        """
+        Import flows from backup/sharing
 
-            # Ensure device_id matches
-            if flow_list.device_id != device_id:
-                logger.warning(
-                    f"[FlowManager] Device ID mismatch in import, updating to {device_id}"
-                )
-                flow_list.device_id = device_id
+        A single flow export ("flow") is added to the device's flows, replacing
+        the one with the same ID. A list of flows ("flows") replaces them all.
+        """
+        try:
+            if "flow" in data:
+                flow = SensorCollectionFlow.model_validate(data["flow"])
+                imported = [flow]
+                flow_list = self._load_flows(device_id)
+                flows = [*flow_list.flows]
+                known_ids = [f.flow_id for f in flows]
+                if flow.flow_id in known_ids:
+                    flows[known_ids.index(flow.flow_id)] = flow
+                else:
+                    flows.append(flow)
+            elif "flows" in data:
+                flow_list = FlowList(**{**data, "device_id": device_id})
+                imported = flows = flow_list.flows
+            else:
+                raise ValueError("the import has no flows")
+
+            for flow in imported:
+                self._assign_to_device(flow, device_id)
 
             # Save (existing entries that are invalid are kept)
-            self._save_flows(device_id, flow_list, flow_list.flows)
+            self._save_flows(device_id, flow_list, flows)
 
             logger.info(
-                f"[FlowManager] Imported {len(flow_list.flows)} flows for {device_id}"
+                f"[FlowManager] Imported {len(imported)} flows for {device_id}"
             )
             return True
 
         except Exception as e:
             logger.error(f"[FlowManager] Failed to import flows: {e}")
             return False
+
+    def _assign_to_device(self, flow: SensorCollectionFlow, device_id: str):
+        """Make a flow that may come from another device belong to this one"""
+        flow.device_id = device_id
+        stable_id = flow.stable_device_id
+        if stable_id and self._get_flow_file(stable_id) != self._get_flow_file(
+            device_id
+        ):
+            flow.stable_device_id = None
 
     # ============================================================================
     # Phase 9: Flow Templates

@@ -30,6 +30,7 @@ def backend():
             manager=importlib.import_module("core.flows.flow_manager"),
             models=importlib.import_module("core.flows.flow_models"),
             migration=importlib.import_module("routes.migration"),
+            routes=importlib.import_module("routes.flows"),
             service=importlib.import_module("services.flow_service"),
         )
 
@@ -145,6 +146,78 @@ def test_importing_a_corrected_flow_replaces_the_invalid_one(manager, flows_dir)
     assert saved_ids(path) == ["a", "bad", ["odd"]]
     assert "bad" in ids(manager.get_all_flows())
     assert len(list(flows_dir.glob("*.bak"))) == 1  # Still has the old one
+
+
+def export_one(backend, manager, flow_id):
+    """What the export button downloads, after a trip through a file"""
+    service = backend.service.FlowService.__new__(backend.service.FlowService)
+    service.flow_manager = manager
+    exported = asyncio.run(backend.routes.export_flow(DEVICE, flow_id, service))
+    return json.loads(json.dumps(exported, default=str))
+
+
+def test_importing_a_single_flow_keeps_the_others(backend, manager, flows_dir):
+    path = write(flows_dir, [entry("a"), BAD, entry("c")])
+    exported = export_one(backend, manager, "a")
+    assert exported["export_type"] == "single_flow"  # Shown in the preview
+
+    manager.update_flow(new_flow(backend, "a", name="Changed"))
+    assert manager.import_flows(DEVICE, exported) is True
+    assert saved_ids(path) == ["a", "bad", "c"]
+    assert saved(path)[0]["name"] == "Name a"
+
+    assert manager.delete_flow(DEVICE, "a") is True
+    del exported["export_type"]  # Exports from older versions
+    assert manager.import_flows(DEVICE, exported) is True
+    assert sorted(saved_ids(path)) == ["a", "bad", "c"]
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_flows_imported_to_another_device_belong_to_it(
+    backend, manager, flows_dir, single
+):
+    source = write(flows_dir, [entry("a")])
+    before = source.read_bytes()
+    data = json.loads(before)
+    if single:
+        data = export_one(backend, manager, "a")
+
+    assert manager.import_flows("OTHER", data) is True
+
+    (flow,) = saved(flows_dir / "flows_OTHER.json")
+    assert (flow["device_id"], flow["stable_device_id"]) == ("OTHER", None)
+    assert ids(manager.get_device_flows("OTHER")) == ["a"]
+    assert source.read_bytes() == before
+
+
+def test_import_to_a_new_address_keeps_the_stable_id(manager, flows_dir, aliases):
+    aliases["10.0.0.5:5555"] = DEVICE
+    data = {"device_id": DEVICE, "flows": [entry("a")]}
+
+    assert manager.import_flows("10.0.0.5:5555", data) is True
+
+    (flow,) = saved(flows_dir / FILE_NAME)
+    assert flow["device_id"] == "10.0.0.5:5555"
+    assert flow["stable_device_id"] == DEVICE
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"device_id": DEVICE},
+        {"device_id": DEVICE, "sensors": []},
+        {"device_id": DEVICE, "flow": None},
+        {"device_id": DEVICE, "flow": {"flow_id": "x"}},
+    ],
+    ids=["nothing", "sensor-export", "empty-flow", "invalid-flow"],
+)
+def test_import_without_usable_flows_changes_nothing(manager, flows_dir, data):
+    path = write(flows_dir, [entry("a")])
+    before = path.read_bytes()
+
+    assert manager.import_flows(DEVICE, data) is False
+
+    assert path.read_bytes() == before
 
 
 def test_flow_changed_to_an_invalid_value_is_not_saved(manager, flows_dir):
