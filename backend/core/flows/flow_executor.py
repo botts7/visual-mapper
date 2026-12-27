@@ -566,9 +566,8 @@ class FlowExecutor:
         effective_timeout = max(flow.flow_timeout, calculated_timeout)
         if effective_timeout > flow.flow_timeout:
             logger.info(f"[FlowExecutor] Auto-adjusting timeout: {flow.flow_timeout}s -> {effective_timeout}s (based on {len(flow.steps)} steps)")
-            # Temporarily override for this execution
-            original_timeout = flow.flow_timeout
-            flow.flow_timeout = effective_timeout
+            # Not set on the flow: it is saved after the run, and a value over
+            # the model's limit would make the saved flow invalid
 
         logger.info(f"[FlowExecutor] Starting flow {flow.flow_id} ({flow.name})")
 
@@ -698,9 +697,9 @@ class FlowExecutor:
             for i, step in enumerate(flow.steps):
                 # Timeout check
                 elapsed = time.time() - start_time
-                if elapsed > flow.flow_timeout:
+                if elapsed > effective_timeout:
                     self._set_error_with_hint(
-                        result, f"Flow timeout after {elapsed:.1f}s (limit: {flow.flow_timeout}s)"
+                        result, f"Flow timeout after {elapsed:.1f}s (limit: {effective_timeout}s)"
                     )
                     result.failed_step = i
                     logger.warning(f"  {result.error_message}")

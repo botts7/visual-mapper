@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 import logging
 
 from .sensor_models import SensorDefinition, SensorList
-from .sensor_store import SensorFileError, SensorStore
 from services.device_identity import get_device_identity_resolver
+from utils.entry_file_store import EntryFileError, EntryFileStore
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,14 @@ class SensorManager:
         """
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self._store = SensorStore()
+        self._store = EntryFileStore(
+            kind="sensor",
+            entry_model=SensorDefinition,
+            id_key="sensor_id",
+            name_path=("friendly_name",),
+            list_model=SensorList,
+            entries_key="sensors",
+        )
         logger.info(f"[SensorManager] Initialized with data_dir={self.data_dir}")
 
     def _load_all_sensors(self):
@@ -60,8 +67,8 @@ class SensorManager:
     def _read_sensors(self, sensor_file: Path) -> List[SensorDefinition]:
         """Sensors of a file for read-only use; none if it cannot be read"""
         try:
-            return self._store.load(sensor_file, "").sensor_list.sensors
-        except SensorFileError:
+            return self._store.load(sensor_file, "").document.sensors
+        except EntryFileError:
             return []  # Already logged by the store
 
     def _save_sensor_list(self, sensor_file: Path, sensor_list: SensorList) -> bool:
@@ -91,7 +98,7 @@ class SensorManager:
 
         Raises:
             ValueError: If sensor_id already exists
-            SensorFileError: If the device's sensor file cannot be read
+            EntryFileError: If the device's sensor file cannot be read
         """
         # Generate sensor ID if not provided
         if not sensor.sensor_id or sensor.sensor_id == "":
@@ -100,10 +107,10 @@ class SensorManager:
         # Load existing sensors
         sensor_file = self._get_sensor_file(sensor.device_id)
         loaded = self._store.load(sensor_file, sensor.device_id)
-        sensor_list = loaded.sensor_list
+        sensor_list = loaded.document
 
         # Check for duplicate ID
-        if sensor.sensor_id in loaded.sensor_ids:
+        if sensor.sensor_id in loaded.ids:
             raise ValueError(
                 f"Sensor ID {sensor.sensor_id} already exists for device {sensor.device_id}"
             )
@@ -220,8 +227,8 @@ class SensorManager:
         updated: List[SensorDefinition] = []
         for sensor_file in self.data_dir.glob("sensors_*.json"):
             try:
-                sensor_list = self._store.load(sensor_file, "").sensor_list
-            except SensorFileError:
+                sensor_list = self._store.load(sensor_file, "").document
+            except EntryFileError:
                 continue  # Already logged by the store
 
             old_ids = set()
@@ -259,10 +266,10 @@ class SensorManager:
 
         Raises:
             ValueError: If sensor doesn't exist
-            SensorFileError: If the device's sensor file cannot be read
+            EntryFileError: If the device's sensor file cannot be read
         """
         sensor_file = self._get_sensor_file(sensor.device_id)
-        sensor_list = self._store.load(sensor_file, sensor.device_id).sensor_list
+        sensor_list = self._store.load(sensor_file, sensor.device_id).document
 
         # Find and update sensor
         found = False
@@ -325,8 +332,8 @@ class SensorManager:
     ) -> bool:
         """Remove matching sensors from one file; False if there were none"""
         try:
-            sensor_list = self._store.load(sensor_file, "").sensor_list
-        except SensorFileError:
+            sensor_list = self._store.load(sensor_file, "").document
+        except EntryFileError:
             return False  # Already logged by the store
 
         kept = [s for s in sensor_list.sensors if not matches(s)]
@@ -346,10 +353,10 @@ class SensorManager:
             Number of sensors deleted
 
         Raises:
-            SensorFileError: If the device's sensor file cannot be read
+            EntryFileError: If the device's sensor file cannot be read
         """
         sensor_file = self._get_sensor_file(device_id)
-        sensor_list = self._store.load(sensor_file, device_id).sensor_list
+        sensor_list = self._store.load(sensor_file, device_id).document
         count = len(sensor_list.sensors)
 
         sensor_list.sensors = []
@@ -376,10 +383,10 @@ class SensorManager:
         Export all sensors for a device as JSON
 
         Raises:
-            SensorFileError: If the device's sensor file cannot be read
+            EntryFileError: If the device's sensor file cannot be read
         """
         sensor_file = self._get_sensor_file(device_id)
-        sensor_list = self._store.load(sensor_file, device_id).sensor_list
+        sensor_list = self._store.load(sensor_file, device_id).document
         return sensor_list.model_dump(mode="json")
 
     def import_sensors(
@@ -415,10 +422,10 @@ class SensorManager:
                 count = len(imported_list.sensors)
             else:
                 # Merge with existing sensors
-                result_list = loaded.sensor_list
+                result_list = loaded.document
 
                 # Add new sensors (skip duplicates)
-                existing_ids = loaded.sensor_ids
+                existing_ids = loaded.ids
                 added = 0
                 for sensor in imported_list.sensors:
                     if sensor.sensor_id not in existing_ids:
