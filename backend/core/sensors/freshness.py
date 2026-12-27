@@ -6,10 +6,10 @@ Opt-in per sensor (SensorDefinition.track_freshness). Keeps three times apart:
 - last_attempt: when we last tried to read the sensor (success or not)
 - last_success: when a read last produced a usable value. A successful read of
   an unchanged value still moves it forward.
-- source_time:  when the source itself says the value was measured. Only
-  changes when a caller supplies it. None means unknown. Core never derives it
-  from the read time; interpreting app labels like "vor 19 Minuten" is left to
-  readers, which pass the result to record_success().
+- source_time:  when the source itself says the value was measured. None means
+  unknown; it is never derived from the read time alone. It comes from an age
+  label in the app (source_time_pattern, see source_time.py) or from a reader
+  that passes it to record_success(). source_text is the label as shown.
 
 On a failed read the last good value and its timestamps stay as they are; only
 last_attempt, capture_status, failure_reason and consecutive_failures change.
@@ -44,6 +44,7 @@ REASON_CAPTURE_ERROR = "capture_error"
 REASON_FALLBACK = "fallback_used"  # only the fallback_value was available
 
 MAX_REASON_LENGTH = 120
+MAX_SOURCE_TEXT_LENGTH = 200
 
 
 class SensorFreshness(BaseModel):
@@ -52,6 +53,7 @@ class SensorFreshness(BaseModel):
     last_attempt: Optional[datetime] = None
     last_success: Optional[datetime] = None
     source_time: Optional[datetime] = None
+    source_text: Optional[str] = None  # app label source_time was read from
     confirmed_value: Optional[str] = None  # state payload of last_success
     capture_status: Optional[str] = None  # "ok" | "failed" | None (never tried)
     failure_reason: Optional[str] = None
@@ -110,6 +112,22 @@ def record_success(
     return True
 
 
+def known_source_time(sensor) -> Optional[datetime]:
+    state = getattr(sensor, "freshness", None)
+    return _as_utc(state.source_time) if state and state.source_time else None
+
+
+def record_source(
+    sensor, source_time: Optional[datetime], source_text: Optional[str]
+) -> None:
+    """Replace the source evidence of a successful read; None clears it."""
+    if not is_tracked(sensor):
+        return
+    state = _state(sensor)
+    state.source_time = _as_utc(source_time) if source_time else None
+    state.source_text = source_text[:MAX_SOURCE_TEXT_LENGTH] if source_text else None
+
+
 def record_failure(sensor, reason: str, now: Optional[datetime] = None) -> bool:
     """
     Record a failed read. The value, last_success and source_time are kept.
@@ -140,6 +158,7 @@ def freshness_attributes(sensor) -> Dict[str, Any]:
         "last_attempt": _iso(state.last_attempt),
         "last_success": _iso(state.last_success),
         "source_time": _iso(state.source_time),
+        "source_text": state.source_text,
         "confirmed_value": state.confirmed_value,
         "capture_status": state.capture_status,
         "failure_reason": state.failure_reason,
@@ -150,7 +169,7 @@ def freshness_attributes(sensor) -> Dict[str, Any]:
 # Freshness fields the editor may leave out; a plain replace would drop them.
 # current_value / last_updated are deliberately not carried over: an edit
 # (e.g. a new extraction rule) still forces a fresh capture, as before.
-STATE_FIELDS = ("freshness", "track_freshness")
+STATE_FIELDS = ("freshness", "track_freshness", "source_time_pattern")
 
 
 def carry_over_state(incoming, existing) -> None:
@@ -162,3 +181,11 @@ def carry_over_state(incoming, existing) -> None:
     for field in STATE_FIELDS:
         if field not in sent:
             setattr(incoming, field, getattr(existing, field, None))
+
+    # Another label (or none): the old one no longer says when this was measured
+    before = getattr(existing, "source_time_pattern", None)
+    if before and before != getattr(incoming, "source_time_pattern", None):
+        if getattr(incoming, "freshness", None):
+            incoming.freshness = incoming.freshness.model_copy(
+                update={"source_time": None, "source_text": None}
+            )
