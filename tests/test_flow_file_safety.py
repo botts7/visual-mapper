@@ -186,8 +186,38 @@ def test_flows_imported_to_another_device_belong_to_it(
 
     (flow,) = saved(flows_dir / "flows_OTHER.json")
     assert (flow["device_id"], flow["stable_device_id"]) == ("OTHER", None)
-    assert ids(manager.get_device_flows("OTHER")) == ["a"]
+    # Lists and the scheduler go by flow ID, so the copy needs its own
+    assert ids(manager.get_all_flows()) == ["a", "a_OTHER"]
     assert source.read_bytes() == before
+
+    assert manager.import_flows("OTHER", data) is True  # Replaces the copy
+    assert ids(manager.get_all_flows()) == ["a", "a_OTHER"]
+
+
+def test_imported_flows_are_scheduled_right_away(backend, manager, flows_dir):
+    write(flows_dir, [entry("a")])
+    scheduler_module = importlib.import_module("core.flows.flow_scheduler")
+
+    async def run():
+        scheduler = scheduler_module.FlowScheduler(MagicMock(), manager)
+        deps = SimpleNamespace(flow_manager=manager, flow_scheduler=scheduler)
+        with (
+            patch.object(backend.routes, "get_deps", return_value=deps),
+            patch.object(scheduler, "_run_periodic_flow", lambda _: asyncio.sleep(60)),
+        ):
+            await scheduler.reload_flows(DEVICE)
+            running = scheduler._periodic_tasks["a"]
+            exported = {"flow": entry("a")}
+            await backend.routes.import_flows("OTHER", exported)
+            tasks = dict(scheduler._periodic_tasks)
+        for task in tasks.values():
+            task.cancel()
+        return running, tasks
+
+    running, tasks = asyncio.run(run())
+
+    assert sorted(tasks) == ["a", "a_OTHER"]
+    assert tasks["a"] is running  # The other device's flow is not disturbed
 
 
 def test_import_to_a_new_address_keeps_the_stable_id(manager, flows_dir, aliases):

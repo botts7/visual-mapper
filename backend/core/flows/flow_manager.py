@@ -543,11 +543,13 @@ class FlowManager:
 
         A single flow export ("flow") is added to the device's flows, replacing
         the one with the same ID. A list of flows ("flows") replaces them all.
+        A flow whose ID is used by another device gets an ID of its own.
         """
         try:
             if "flow" in data:
                 flow = SensorCollectionFlow.model_validate(data["flow"])
                 imported = [flow]
+                self._assign_to_device(imported, device_id)
                 flow_list = self._load_flows(device_id)
                 flows = [*flow_list.flows]
                 known_ids = [f.flow_id for f in flows]
@@ -558,11 +560,9 @@ class FlowManager:
             elif "flows" in data:
                 flow_list = FlowList(**{**data, "device_id": device_id})
                 imported = flows = flow_list.flows
+                self._assign_to_device(imported, device_id)
             else:
                 raise ValueError("the import has no flows")
-
-            for flow in imported:
-                self._assign_to_device(flow, device_id)
 
             # Save (existing entries that are invalid are kept)
             self._save_flows(device_id, flow_list, flows)
@@ -576,14 +576,28 @@ class FlowManager:
             logger.error(f"[FlowManager] Failed to import flows: {e}")
             return False
 
-    def _assign_to_device(self, flow: SensorCollectionFlow, device_id: str):
-        """Make a flow that may come from another device belong to this one"""
-        flow.device_id = device_id
-        stable_id = flow.stable_device_id
-        if stable_id and self._get_flow_file(stable_id) != self._get_flow_file(
-            device_id
-        ):
-            flow.stable_device_id = None
+    def _assign_to_device(self, flows: List[SensorCollectionFlow], device_id: str):
+        """Make flows that may come from another device belong to this one"""
+        flow_file = self._get_flow_file(device_id)
+
+        def is_other_device(other_id: str) -> bool:
+            return self._get_flow_file(other_id) != flow_file
+
+        # Flow lists and the scheduler go by flow ID alone, so an ID can be in
+        # use on one device only
+        taken = {
+            flow.flow_id
+            for flow in self.get_all_flows()
+            if is_other_device(flow.stable_device_id or flow.device_id)
+        }
+        for flow in flows:
+            flow.device_id = device_id
+            if flow.stable_device_id and is_other_device(flow.stable_device_id):
+                flow.stable_device_id = None
+            if flow.flow_id in taken:
+                # Always the same new ID, so importing again replaces the copy
+                suffix = flow_file.stem.replace("flows_", "", 1)
+                flow.flow_id = f"{flow.flow_id}_{suffix}"
 
     # ============================================================================
     # Phase 9: Flow Templates
