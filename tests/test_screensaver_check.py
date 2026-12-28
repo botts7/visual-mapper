@@ -84,6 +84,22 @@ def test_dismiss_leaves_a_phone_without_screensaver_alone(awake):
     assert device.actions == []
 
 
+def test_launch_app_closes_the_shade_before_checking_for_a_lock_screen():
+    device = FakeDevice(dreaming=False)
+    bridge = ADBBridge.__new__(ADBBridge)
+    bridge._resolve_device_connection = AsyncMock(return_value=(device, "device"))
+
+    async def clean_ui_state(*_args):
+        assert device.actions == ["cmd statusbar collapse"]
+        return True
+
+    bridge._ensure_clean_ui_state = clean_ui_state
+    with patch("asyncio.sleep", AsyncMock()):
+        assert asyncio.run(bridge.launch_app("device", "com.example")) is True
+    assert device.force_stops == []
+    assert HOME not in device.actions
+
+
 def test_wake_screen_on_awake_phone_only_sends_wakeup():
     device = FakeDevice(dreaming=False)
     assert call(device, "wake_screen") is True
