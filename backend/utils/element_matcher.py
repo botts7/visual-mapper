@@ -9,7 +9,9 @@ flow step already stores for an element. These keys are used here:
     text, class, resource_id   exact (find_unique only)
 
 Both content_desc keys compare the whole description, so "Klimatisierung"
-never matches "Klimatisierung starten". Spaces around it are ignored.
+never matches "Klimatisierung starten". Spaces around it are ignored. Some apps
+put several lines in one description, so in a pattern "." also matches a line
+break.
 
 find_unique() fails instead of guessing: every key that is set must match, and
 exactly one element may do so.
@@ -45,7 +47,7 @@ def content_desc_matches(element: Dict[str, Any], spec: Dict[str, Any]) -> bool:
     pattern = get(spec, "content_desc_pattern")
     if exact and have != exact.strip():
         return False
-    if pattern and not (have and re.fullmatch(pattern, have)):
+    if pattern and not (have and re.fullmatch(pattern, have, re.DOTALL)):
         return False
     return True
 

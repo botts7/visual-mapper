@@ -139,6 +139,8 @@ def taps(ex):
         (r"content-desc~=Zieltemperatur [\d,]+ °C", climate(), True),
         (r"content-desc~=Klima", climate(), False),  # whole description
         ("content-desc=a=b", [node("0", desc="a=b")], True),
+        # Seen on a real phone: one description over several lines
+        (r"content-desc~=\d+%, .*", [node("0", desc="87%, Switched off\n475\nkm")], True),
     ],
 )
 def test_condition(vm, criteria, ui, expected):
