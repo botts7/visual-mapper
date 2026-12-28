@@ -2595,7 +2595,9 @@ class ADBBridge:
                 # Wake sequence
                 await conn.shell("input keyevent 224")  # WAKEUP
                 await asyncio.sleep(0.3)
-                await conn.shell("input keyevent 26")  # POWER backup
+                # POWER toggles, so only use it as a backup when WAKEUP didn't work
+                if not await self.is_screen_on(device_id):
+                    await conn.shell("input keyevent 26")  # POWER backup
 
                 # Samsung needs longer stabilization (1.5s base + progressive delay)
                 await asyncio.sleep(1.5 + retry_delay)

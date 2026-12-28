@@ -378,6 +378,10 @@ class FlowExecutionResult(BaseModel):
     bounds_repaired: List[Dict[str, Any]] = []  # Elements with auto-repaired bounds
     partial_success: bool = False  # True if some steps succeeded but flow had issues
 
+    # Set by the scheduler's auto mode
+    execution_method: str = "server"
+    used_fallback: bool = False
+
     # Execution mode flags (set by caller, used by step executors)
     strict_mode: bool = False  # Fail on navigation errors
     repair_mode: bool = False  # Auto-update drifted bounds
