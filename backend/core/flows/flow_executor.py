@@ -91,7 +91,7 @@ class FlowExecutor:
 
         # Step type to handler mapping
         self.step_handlers = {
-            FlowStepType.LAUNCH_APP: self._execute_launch_app,
+            FlowStepType.LAUNCH_APP: self._execute_guarded_launch_app,
             FlowStepType.WAIT: self._execute_wait,
             FlowStepType.TAP: self._execute_tap,
             FlowStepType.SWIPE: self._execute_swipe,
@@ -674,12 +674,22 @@ class FlowExecutor:
                         f"[FlowExecutor] First expected screen: {first_expected_activity.split('/')[-1] if '/' in first_expected_activity else first_expected_activity}"
                     )
                 init_success = await self._ensure_known_starting_point(
-                    flow.device_id, target_package, first_expected_activity
+                    flow.device_id, target_package, first_expected_activity, result
                 )
                 if not init_success:
-                    logger.warning(
-                        "[FlowExecutor] Failed to initialize starting point, continuing anyway..."
-                    )
+                    # Steps must not run on another app's screen. A screen that is
+                    # wrong inside the app is left to the step checks.
+                    current = await self.adb_bridge.get_current_activity(flow.device_id)
+                    if result.launch_failed and target_package not in (current or ""):
+                        self._set_error_with_hint(
+                            result, f"Launch failed: could not open {target_package}"
+                        )
+                        result.failed_step = 0
+                    else:
+                        result.launch_failed = False
+                        logger.warning(
+                            "[FlowExecutor] Failed to initialize starting point, continuing anyway..."
+                        )
             else:
                 logger.debug(
                     "[FlowExecutor] No target package found, skipping initialization"
@@ -702,6 +712,9 @@ class FlowExecutor:
 
             # Execute steps sequentially
             for i, step in enumerate(flow.steps):
+                if result.launch_failed:  # The app did not open
+                    break
+
                 # Timeout check
                 elapsed = time.time() - start_time
                 if elapsed > effective_timeout:
@@ -797,7 +810,8 @@ class FlowExecutor:
                     if not success:
                         step_log.error = f"Step failed: {step.step_type}"
                         step_result.error_message = f"Step failed: {step.step_type}"
-                        result.failed_step = i
+                        if result.failed_step is None:  # Matches error_message
+                            result.failed_step = i
                         if not result.error_message:
                             self._set_error_with_hint(
                                 result, f"Step {i+1} failed: {step.step_type}"
@@ -819,6 +833,19 @@ class FlowExecutor:
                             )
                             execution_log.steps.append(step_log)
                             break
+
+                    # The next steps would act on the wrong screen, so this stops
+                    # the flow without stop_on_error, also from a nested launch.
+                    if result.launch_failed:
+                        logger.warning("  Stopping flow: app launch failed")
+                        step_log.success = step_result.success = False
+                        if result.failed_step is None:
+                            result.failed_step = i
+                        if not result.error_message:
+                            self._set_error_with_hint(
+                                result, f"Step {i+1} failed: app launch failed"
+                            )
+                        break
 
                     result.executed_steps += 1
 
@@ -912,8 +939,11 @@ class FlowExecutor:
                     step_log.duration_ms = int((time.time() - step_start) * 1000)
                     execution_log.steps.append(step_log)
 
-            # Mark success if all steps executed
-            result.success = result.executed_steps == len(flow.steps)
+            # A step that failed without stopping the flow counts as executed, but
+            # the flow is then only a partial success
+            ran_to_end = result.executed_steps == len(flow.steps)
+            result.success = ran_to_end and result.failed_step is None
+            result.partial_success = ran_to_end and not result.success
 
             # Update flow metadata
             flow.last_executed = datetime.now(timezone.utc)
@@ -926,7 +956,15 @@ class FlowExecutor:
                 logger.info(
                     f"[FlowExecutor] Flow {flow.flow_id} completed successfully"
                 )
+            else:
+                flow.failure_count += 1
+                flow.last_success = False
+                flow.last_error = result.error_message
+                logger.error(
+                    f"[FlowExecutor] Flow {flow.flow_id} failed: {result.error_message}"
+                )
 
+            if ran_to_end:
                 # Backtrack: Navigate back to starting screen for faster next run
                 if flow.backtrack_after and navigation_depth > 0:
                     logger.info(
@@ -959,13 +997,6 @@ class FlowExecutor:
                         logger.warning(f"  [Backtrack] Failed to navigate back: {e}")
                 elif flow.backtrack_after:
                     logger.debug(f"  [Backtrack] No navigation to backtrack (depth=0)")
-            else:
-                flow.failure_count += 1
-                flow.last_success = False
-                flow.last_error = result.error_message
-                logger.error(
-                    f"[FlowExecutor] Flow {flow.flow_id} failed: {result.error_message}"
-                )
 
             # Save updated flow state
             self.flow_manager.update_flow(flow)
@@ -978,8 +1009,8 @@ class FlowExecutor:
             )
 
         finally:
-            # Auto-sleep screen ONLY if flow was successful (don't sleep if failed - user might be using it!)
-            if flow.auto_sleep_after and result.success:
+            # Auto-sleep screen ONLY if the flow ran to the end (don't sleep if it stopped - user might be using it!)
+            if flow.auto_sleep_after and (result.success or result.partial_success):
                 # Check if wizard is active on this device - skip sleep if so
                 # NOTE: Device may have multiple IDs (USB serial vs WiFi IP) - check all
                 try:
@@ -1150,79 +1181,45 @@ class FlowExecutor:
                 f"(from {sum(len(f.steps) for f in group.flows)} original steps)"
             )
 
-            # Execute consolidated steps
-            all_captured_sensors = {}
-            step_results = []
+            # Values from an earlier run must not be reused
+            self._session_captured_sensors = {}
+            stop_on_error = any(flow.stop_on_error for flow in group.flows)
 
             for i, step in enumerate(consolidated_steps):
-                step_start = time.time()
                 step_desc = step.description or step.step_type
-
                 logger.debug(f"  [Consolidated] Step {i+1}: {step_desc}")
 
+                error = None
                 try:
-                    # Get the handler for this step type
-                    handler = self.step_handlers.get(step.step_type)
-                    if not handler:
-                        logger.warning(
-                            f"  [Consolidated] Unknown step type: {step.step_type}"
-                        )
-                        continue
+                    if not await self._execute_single_step(device_id, step, result):
+                        error = f"Step {i+1} failed: {step.step_type}"
+                except LoopControlSignal as e:
+                    error = f"Step {i+1} failed: {e}"
 
-                    # Execute step (use primary flow's device_id)
-                    step_success, step_details = await handler(
-                        device_id, step, primary_flow
+                result.step_results.append(
+                    StepResult(
+                        step_index=i,
+                        step_type=step.step_type,
+                        description=step_desc,
+                        success=error is None,
+                        error_message=error,
                     )
+                )
 
-                    if step_success:
-                        result.executed_steps += 1
+                if error:
+                    logger.warning(f"  [Consolidated] {error}")
+                    if result.failed_step is None:
+                        result.failed_step = i
+                        result.error_message = error
+                    # Later steps would act on the wrong screen
+                    if result.launch_failed or stop_on_error:
+                        break
+                result.executed_steps += 1
 
-                        # Collect sensor captures
-                        if (
-                            step.step_type == "capture_sensors"
-                            and step_details
-                            and "captures" in step_details
-                        ):
-                            all_captured_sensors.update(step_details["captures"])
-
-                        step_results.append(
-                            StepResult(
-                                step_index=i,
-                                step_type=step.step_type,
-                                description=step_desc,
-                                success=True,
-                                details=step_details or {},
-                            )
-                        )
-                    else:
-                        error_msg = step_details.get("error", "Step failed") if step_details else "Step failed"
-                        step_results.append(
-                            StepResult(
-                                step_index=i,
-                                step_type=step.step_type,
-                                description=step_desc,
-                                success=False,
-                                error_message=error_msg,
-                            )
-                        )
-                        logger.warning(f"  [Consolidated] Step {i+1} failed: {error_msg}")
-
-                except Exception as e:
-                    logger.error(f"  [Consolidated] Step {i+1} error: {e}")
-                    step_results.append(
-                        StepResult(
-                            step_index=i,
-                            step_type=step.step_type,
-                            description=step_desc,
-                            success=False,
-                            error_message=str(e),
-                        )
-                    )
-
-            # Mark success if we captured at least some sensors
-            result.captured_sensors = all_captured_sensors
-            result.step_results = step_results
-            result.success = len(all_captured_sensors) > 0
+            # Same rules as a single flow
+            ran_to_end = result.executed_steps == len(consolidated_steps)
+            result.success = ran_to_end and result.failed_step is None
+            result.partial_success = ran_to_end and not result.success
 
             # Update each flow's metadata
             for flow in group.flows:
@@ -1241,7 +1238,7 @@ class FlowExecutor:
             logger.info(
                 f"[FlowExecutor] Consolidated execution completed: "
                 f"{result.executed_steps}/{len(consolidated_steps)} steps, "
-                f"{len(all_captured_sensors)} sensors captured"
+                f"{len(result.captured_sensors)} sensors captured"
             )
 
         except Exception as e:
@@ -1389,6 +1386,7 @@ class FlowExecutor:
 
         for attempt in range(max_attempts):
             try:
+                result.launch_failed = False  # A retry gets a fresh start
                 # Phase 8: State validation before step execution
                 # Skip validation for certain steps:
                 # - launch/restart: app just needs to be open
@@ -1501,6 +1499,11 @@ class FlowExecutor:
     # Step Handlers
     # ============================================================================
 
+    @staticmethod
+    def _spec_resource_id(spec: Dict[str, Any]) -> Optional[str]:
+        """Resource id of a saved element. The web UI saves it under either key."""
+        return spec.get("resource_id") or spec.get("resource-id")
+
     async def _extract_timestamp_text(
         self, device_id: str, timestamp_element: Dict[str, Any]
     ) -> Optional[str]:
@@ -1509,43 +1512,50 @@ class FlowExecutor:
 
         Args:
             device_id: Device ID
-            timestamp_element: Element config with bounds, text, resource-id
+            timestamp_element: Element config with bounds and resource id
 
         Returns:
             Current timestamp text or None if not found
         """
         try:
-            # Get current screen elements
-            elements_response = await self.adb_bridge.get_ui_elements(device_id)
-            if not elements_response or "elements" not in elements_response:
-                return None
+            # Not from the cache, which would never show a change
+            elements = await self.adb_bridge.get_ui_elements(
+                device_id, force_refresh=True
+            )
 
-            elements = elements_response["elements"]
+            # Match by resource id, or by bounds if the element has none
+            resource_id = self._spec_resource_id(timestamp_element)
+            if resource_id:
+                elements = [
+                    el for el in elements if el.get("resource_id") == resource_id
+                ]
 
-            # Find element by matching resource-id (most reliable) or bounds
-            for el in elements:
-                # Match by resource-id (most reliable)
-                if timestamp_element.get("resource-id"):
-                    if el.get("resource-id") == timestamp_element.get("resource-id"):
-                        return el.get("text", "").strip()
-
-                # Match by bounds (if resource-id not available)
-                if timestamp_element.get("bounds"):
-                    ts_bounds = timestamp_element["bounds"]
-                    el_bounds = el.get("bounds", {})
-
-                    # Check if bounds match (with small tolerance of ±10px)
-                    if (
-                        abs(el_bounds.get("x", 0) - ts_bounds.get("x", 0)) < 10
-                        and abs(el_bounds.get("y", 0) - ts_bounds.get("y", 0)) < 10
+            match = elements[0] if resource_id and elements else None
+            target = timestamp_element.get("bounds")
+            if target:
+                for el in elements:
+                    bounds = el.get("bounds")
+                    # Small tolerance (10px)
+                    if bounds and all(
+                        abs(bounds.get(axis, 0) - target.get(axis, 0)) < 10
+                        for axis in ("x", "y")
                     ):
-                        return el.get("text", "").strip()
+                        match = el
+                        break
 
-            return None
+            return (match.get("text") or "").strip() if match else None
 
         except Exception as e:
             logger.error(f"  Failed to extract timestamp text: {e}")
             return None
+
+    async def _execute_guarded_launch_app(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """Launch step that stops the whole flow if it fails (see execute_flow)."""
+        success = await self._execute_launch_app(device_id, step, result)
+        result.launch_failed = not success
+        return success
 
     async def _execute_launch_app(
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
@@ -2340,7 +2350,7 @@ class FlowExecutor:
 
             needs_update, seconds_until = self._sensor_needs_update(sensor, device_id)
 
-            if needs_update:
+            if needs_update or result.force_execute:
                 sensors_to_capture.append(sensor_id)
             else:
                 sensors_skipped.append((sensor_id, sensor.friendly_name if sensor else sensor_id, seconds_until))
@@ -3239,8 +3249,10 @@ class FlowExecutor:
                 for elem in ui_elements:
                     if key == "text" and elem.get("text") == value:
                         return True
-                    elif key == "resource-id" and elem.get("resource-id") == value:
-                        return True
+                    elif key == "resource-id" and value:
+                        resource_id = elem.get("resource_id") or ""
+                        if value in (resource_id, resource_id.split(":id/")[-1]):
+                            return True
                     elif key == "class" and elem.get("class") == value:
                         return True
                 return False
@@ -3325,6 +3337,10 @@ class FlowExecutor:
         Returns:
             True if step succeeded, False otherwise
         """
+        if result.launch_failed:
+            # An earlier nested launch missed its screen: do nothing else
+            return False
+
         handler = self.step_handlers.get(step.step_type)
         if not handler:
             logger.error(f"  Unknown nested step type: {step.step_type}")
@@ -3419,7 +3435,7 @@ class FlowExecutor:
                 for expected_elem in step.expected_ui_elements:
                     expected_text = expected_elem.get("text")
                     expected_class = expected_elem.get("class")
-                    expected_resource_id = expected_elem.get("resource-id")
+                    expected_resource_id = self._spec_resource_id(expected_elem)
 
                     # Search for matching element
                     for elem in ui_elements:
@@ -3428,7 +3444,7 @@ class FlowExecutor:
                             break
                         if expected_class and elem.get("class") == expected_class:
                             if expected_resource_id:
-                                if elem.get("resource-id") == expected_resource_id:
+                                if elem.get("resource_id") == expected_resource_id:
                                     matched_count += 1
                                     break
                             else:
@@ -4046,7 +4062,11 @@ class FlowExecutor:
         return None
 
     async def _ensure_known_starting_point(
-        self, device_id: str, package_name: str, expected_first_activity: str = None
+        self,
+        device_id: str,
+        package_name: str,
+        expected_first_activity: str = None,
+        result: Optional[FlowExecutionResult] = None,
     ) -> bool:
         """
         Ensure a known starting point for consistent flow execution.
@@ -4065,6 +4085,7 @@ class FlowExecutor:
             device_id: Device ID
             package_name: Package name to launch
             expected_first_activity: Optional specific activity the first step expects
+            result: Gets launch_failed set if the app could not be launched
 
         Returns:
             True if initialization succeeded
@@ -4088,6 +4109,8 @@ class FlowExecutor:
 
             if not success:
                 logger.error(f"  [Init] Failed to launch {package_name}")
+                if result:
+                    result.launch_failed = True
                 return False
 
             await asyncio.sleep(2.5)  # Wait for app to fully load

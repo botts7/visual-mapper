@@ -351,8 +351,9 @@ class ExecutionRouter:
             result = await self._execute_on_server(flow, device_lock)
             result.execution_method = "server"
 
-        # If failed, try fallback
-        if not result.success:
+        # If failed, try fallback. Not after a partial success: every step already
+        # ran, and running them again would repeat taps.
+        if not result.success and not result.partial_success:
             actual_fallback = fallback
 
             # Don't try android fallback if not capable
@@ -392,6 +393,10 @@ class ExecutionResult:
     execution_method: str = "server"
     used_fallback: bool = False
     sensor_values: Dict = None
+    # Same as FlowExecutionResult; not known for the companion app
+    executed_steps: int = 0
+    failed_step: Optional[int] = None
+    partial_success: bool = False
 
     def __post_init__(self):
         if self.sensor_values is None:
@@ -845,6 +850,7 @@ class FlowScheduler:
                             self._total_executions.get(device_id, 0) + 1
                         )
 
+                        ran_to_end = result.success or result.partial_success
                         if result.success:
                             method = getattr(result, "execution_method", "server")
                             fallback = getattr(result, "used_fallback", False)
@@ -856,22 +862,6 @@ class FlowScheduler:
                                                f"Completed successfully via {method}{fallback_msg}",
                                                success=True,
                                                details={"steps": result.executed_steps, "method": method})
-
-                            # ============================================
-                            # AUTO-LOCK: After successful flow execution
-                            # ============================================
-                            if await self.should_lock_device(device_id):
-                                try:
-                                    await self.flow_executor.adb_bridge.sleep_screen(
-                                        device_id
-                                    )
-                                    logger.info(
-                                        f"[FlowScheduler] Locked device {device_id} (no flow scheduled soon)"
-                                    )
-                                except Exception as lock_error:
-                                    logger.warning(
-                                        f"[FlowScheduler] Failed to lock device: {lock_error}"
-                                    )
                         else:
                             error_msg = result.error_message or "Unknown error"
                             self._log_activity("failed", queued.flow.flow_id, device_id,
@@ -881,7 +871,23 @@ class FlowScheduler:
                             logger.warning(
                                 f"[FlowScheduler] Flow {queued.flow.flow_id} failed: {result.error_message}"
                             )
-                            # Don't lock on failure - user may need to intervene
+
+                        # ============================================
+                        # AUTO-LOCK: After a flow that ran to the end
+                        # Not if it stopped early - user may need to intervene
+                        # ============================================
+                        if ran_to_end and await self.should_lock_device(device_id):
+                            try:
+                                await self.flow_executor.adb_bridge.sleep_screen(
+                                    device_id
+                                )
+                                logger.info(
+                                    f"[FlowScheduler] Locked device {device_id} (no flow scheduled soon)"
+                                )
+                            except Exception as lock_error:
+                                logger.warning(
+                                    f"[FlowScheduler] Failed to lock device: {lock_error}"
+                                )
 
                     except Exception as e:
                         logger.error(
@@ -1627,14 +1633,6 @@ class FlowScheduler:
                             "sensors_captured": len(result.captured_sensors),
                         },
                     )
-
-                    # Auto-lock if appropriate
-                    if await self.should_lock_device(device_id):
-                        try:
-                            await self.flow_executor.adb_bridge.sleep_screen(device_id)
-                            logger.info(f"[FlowScheduler] Locked device after consolidation")
-                        except Exception as lock_error:
-                            logger.warning(f"[FlowScheduler] Failed to lock: {lock_error}")
                 else:
                     self._log_activity(
                         "consolidation_failed",
@@ -1644,6 +1642,15 @@ class FlowScheduler:
                         success=False,
                         details={"error": result.error_message},
                     )
+
+                # Auto-lock if appropriate (not if the run stopped early)
+                ran_to_end = result.success or result.partial_success
+                if ran_to_end and await self.should_lock_device(device_id):
+                    try:
+                        await self.flow_executor.adb_bridge.sleep_screen(device_id)
+                        logger.info(f"[FlowScheduler] Locked device after consolidation")
+                    except Exception as lock_error:
+                        logger.warning(f"[FlowScheduler] Failed to lock: {lock_error}")
 
             except Exception as e:
                 logger.error(

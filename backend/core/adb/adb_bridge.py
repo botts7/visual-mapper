@@ -2571,7 +2571,9 @@ class ADBBridge:
                 # Wake sequence
                 await conn.shell("input keyevent 224")  # WAKEUP
                 await asyncio.sleep(0.3)
-                await conn.shell("input keyevent 26")  # POWER backup
+                # POWER toggles, so only use it as a backup when WAKEUP didn't work
+                if not await self.is_screen_on(device_id):
+                    await conn.shell("input keyevent 26")  # POWER backup
 
                 # Samsung needs longer stabilization (1.5s base + progressive delay)
                 await asyncio.sleep(1.5 + retry_delay)
@@ -3894,9 +3896,14 @@ class ADBBridge:
             logger.info(f"[ADBBridge] Launching app {package_name} on {device_id}")
 
             # Use monkey to launch app (works without knowing activity name)
-            await conn.shell(
+            output = await conn.shell(
                 f"monkey -p {package_name} -c android.intent.category.LAUNCHER 1"
             )
+            if "No activities found" in (output or ""):
+                logger.error(
+                    f"[ADBBridge] {package_name} is not installed or cannot be opened"
+                )
+                return False
 
             # Wait for app to launch
             await asyncio.sleep(0.5)

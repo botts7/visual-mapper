@@ -448,7 +448,7 @@ class FlowConsolidator:
         - package (for launch_app)
         - x, y coordinates (for tap)
         - element properties (for tap with element)
-        - duration (for wait)
+        - everything but the description (for other steps, such as capture_sensors)
         """
         if not steps:
             return True
@@ -466,7 +466,12 @@ class FlowConsolidator:
 
             elif first.step_type == FlowStepType.TAP:
                 # Compare coordinates or element
-                if step.element and first.element:
+                if any(
+                    s.element and (s.element.get("resource_id") or s.element.get("text"))
+                    for s in (step, first)
+                ):
+                    if not step.element or not first.element:
+                        return False
                     # Compare element identifiers
                     if step.element.get("resource_id") != first.element.get(
                         "resource_id"
@@ -489,6 +494,12 @@ class FlowConsolidator:
                     or step.end_y != first.end_y
                 ):
                     return False
+
+            elif step.model_dump(exclude={"description"}) != first.model_dump(
+                exclude={"description"}
+            ):
+                # Sharing it would drop the other flow's step (e.g. its sensors)
+                return False
 
         return True
 
