@@ -3806,6 +3806,11 @@ class ADBBridge:
             # Dismiss any active screensaver first
             await self.dismiss_screensaver(device_id)
 
+            # Close an open notification shade. Samsung reports it like the lock
+            # screen, which would start the unlock flow on an unlocked phone.
+            await conn.shell("cmd statusbar collapse")
+            await asyncio.sleep(0.5)
+
             # Aggressively clear any UI overlays before launching app
             # Samsung tablets often have persistent notification shade issues
             ui_clean = await self._ensure_clean_ui_state(device_id, conn, resolved_id)
