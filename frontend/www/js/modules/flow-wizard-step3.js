@@ -76,6 +76,7 @@ import {
     stopKeepAwake as sharedStopKeepAwake,
     sendWakeSignal
 } from './device-unlock.js?v=0.4.14-beta.2';
+import { countMatches } from './risky-tap.js?v=0.4.14-beta.2';
 
 // Phase 2 Refactor: Import modularized components
 // These modules were extracted from this file for maintainability
@@ -3320,12 +3321,14 @@ export function toggleTreeView(wizard, show = null) {
 }
 
 /**
- * Handle tap action from tree
+ * Element metadata for a tap step
+ * @param {Object} element
+ * @param {Array} [screenElements] - All elements of the screen it was tapped on
  */
-function buildElementMetadata(element) {
+function buildElementMetadata(element, screenElements) {
     if (!element) return null;
 
-    return {
+    const metadata = {
         text: element.text || null,
         resource_id: element.resource_id || null,
         class: element.class || null,
@@ -3338,8 +3341,15 @@ function buildElementMetadata(element) {
         sibling_index: element.sibling_index ?? null,
         element_index: element.element_index ?? null
     };
+    // 0 means that these are the elements of another screen
+    const matches = countMatches(screenElements, metadata);
+    if (matches > 0) metadata.matches_on_screen = matches;
+    return metadata;
 }
 
+/**
+ * Handle tap action from tree
+ */
 export function handleTreeTap(wizard, element) {
     if (!element?.bounds) return;
 
@@ -3358,7 +3368,7 @@ export function handleTreeTap(wizard, element) {
         x: Math.round(x),
         y: Math.round(y),
         description: `Tap "${element.text || element.class}"`,
-        element: buildElementMetadata(element)
+        element: buildElementMetadata(element, getCurrentScreenElements(wizard))
     });
 
     // Clear stale elements and hover highlight immediately (video updates faster than elements API)
@@ -4675,6 +4685,9 @@ export function canvasToDevice(wizard, canvasX, canvasY) {
  * Execute tap on device and add to flow
  */
 export async function executeTap(wizard, x, y, element = null) {
+    // Before the tap: afterwards the elements are those of the next screen
+    const elementMetadata = buildElementMetadata(element, getCurrentScreenElements(wizard));
+
     // Show tap indicator on canvas
     showTapIndicator(wizard, x, y);
 
@@ -4725,7 +4738,7 @@ export async function executeTap(wizard, x, y, element = null) {
 
     // Include element metadata if available
     if (element) {
-        step.element = buildElementMetadata(element);
+        step.element = elementMetadata;
     }
 
     // Track last executed action (even when paused) for navigation step insertion

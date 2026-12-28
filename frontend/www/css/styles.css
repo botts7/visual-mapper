@@ -1772,3 +1772,48 @@ body.dark-mode .step-item {
     color: #dc2626;
     font-size: 12px;
 }
+
+/* Strict tap hints in the flow wizard and the flow editor */
+.strict-tap-hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-left: 3px solid var(--border-color);
+    font-size: 12px;
+    color: var(--text-color);
+}
+
+.strict-tap-hint.risky {
+    border-left-color: #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
+}
+
+.strict-tap-hint.strict {
+    border-left-color: #16a34a;
+}
+
+.strict-tap-hint span {
+    flex: 1 1 150px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.strict-tap-toggle {
+    padding: 4px 10px;
+    font-size: 12px;
+    background: transparent;
+    color: var(--text-color);
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.strict-tap-note {
+    margin: 8px 0;
+    font-size: 12px;
+    color: var(--text-secondary, #6b7280);
+}

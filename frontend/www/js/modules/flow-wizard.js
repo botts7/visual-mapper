@@ -408,6 +408,7 @@ class FlowWizard {
                     flowStep.y = step.y;
                     if (step.element_id) flowStep.element_resource_id = step.element_id;
                     if (step.element) flowStep.element = step.element;
+                    if (step.strict !== undefined) flowStep.strict = step.strict;
                     break;
                 case 'swipe':
                     flowStep.start_x = step.x1 || step.start_x;
