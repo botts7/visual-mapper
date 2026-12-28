@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -3947,6 +3948,33 @@ class ADBBridge:
         except Exception as e:
             logger.error(f"[ADBBridge] Failed to launch app {package_name}: {e}")
             return False
+
+    async def start_activity(self, device_id: str, component: str) -> bool:
+        """
+        Launch a specific activity.
+
+        Args:
+            device_id: Device identifier
+            component: Full component name (e.g., "com.app/.MainActivity")
+
+        Returns:
+            True if Android accepted the launch. Apps can block this for screens
+            they do not export, so check the current activity afterwards.
+
+        Raises:
+            ValueError: If device not connected
+        """
+        conn, resolved_id = await self._resolve_device_connection(device_id)
+        if not conn:
+            raise ValueError(f"Device not connected: {device_id}")
+
+        output = await conn.shell(f"am start -n {shlex.quote(component)}") or ""
+        if "Error" in output or "Exception" in output:
+            logger.warning(
+                f"[ADBBridge] Could not start {component} on {resolved_id}: {output.strip()}"
+            )
+            return False
+        return True
 
     async def _ensure_clean_ui_state(
         self, device_id: str, conn, resolved_id: str, max_attempts: int = 8
