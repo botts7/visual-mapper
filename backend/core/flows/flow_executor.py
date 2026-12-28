@@ -566,9 +566,8 @@ class FlowExecutor:
         effective_timeout = max(flow.flow_timeout, calculated_timeout)
         if effective_timeout > flow.flow_timeout:
             logger.info(f"[FlowExecutor] Auto-adjusting timeout: {flow.flow_timeout}s -> {effective_timeout}s (based on {len(flow.steps)} steps)")
-            # Temporarily override for this execution
-            original_timeout = flow.flow_timeout
-            flow.flow_timeout = effective_timeout
+            # Not set on the flow: it is saved after the run, and a value over
+            # the model's limit would make the saved flow invalid
 
         logger.info(f"[FlowExecutor] Starting flow {flow.flow_id} ({flow.name})")
 
@@ -698,9 +697,9 @@ class FlowExecutor:
             for i, step in enumerate(flow.steps):
                 # Timeout check
                 elapsed = time.time() - start_time
-                if elapsed > flow.flow_timeout:
+                if elapsed > effective_timeout:
                     self._set_error_with_hint(
-                        result, f"Flow timeout after {elapsed:.1f}s (limit: {flow.flow_timeout}s)"
+                        result, f"Flow timeout after {elapsed:.1f}s (limit: {effective_timeout}s)"
                     )
                     result.failed_step = i
                     logger.warning(f"  {result.error_message}")
@@ -2949,6 +2948,8 @@ class FlowExecutor:
 
             return True
 
+        except (LoopBreakException, LoopContinueException):
+            raise
         except Exception as e:
             logger.error(f"  Conditional evaluation failed: {e}")
             return False
@@ -3067,6 +3068,9 @@ class FlowExecutor:
 
         try:
             return await handler(device_id, step, result)
+        except (LoopBreakException, LoopContinueException):
+            # Only the innermost enclosing loop can consume these signals.
+            raise
         except Exception as e:
             logger.error(f"  Nested step {step.step_type} failed: {e}")
             return False
@@ -4127,7 +4131,7 @@ class FlowExecutor:
         Supports:
         - Fixed iterations: iterations=5
         - Loop variable: loop_variable="i" sets ${i} to current iteration (0-indexed)
-        - Break/continue via special return values
+        - Break/continue via control signals, including inside conditionals
         """
         iterations = step.iterations or 1
         loop_steps = step.loop_steps or []
@@ -4156,15 +4160,6 @@ class FlowExecutor:
                     success = await self._execute_single_step(
                         device_id, nested_step, result
                     )
-
-                    # Check for break/continue signals
-                    if nested_step.step_type == FlowStepType.BREAK_LOOP:
-                        logger.debug(f"    Breaking out of loop at iteration {i + 1}")
-                        return True
-
-                    if nested_step.step_type == FlowStepType.CONTINUE_LOOP:
-                        logger.debug(f"    Continuing to next iteration from {i + 1}")
-                        break  # Break inner loop, continue outer
 
                     if not success:
                         if step.retry_on_failure:

@@ -287,6 +287,7 @@ async def export_flow(
     try:
         flow = service.get_flow(device_id, flow_id)
         return {
+            "export_type": "single_flow",
             "flow_id": flow_id,
             "flow_name": flow.get("name"),
             "device_id": device_id,
@@ -309,6 +310,18 @@ async def import_flows(device_id: str, data: dict):
         success = deps.flow_manager.import_flows(device_id, data)
         if not success:
             raise HTTPException(status_code=400, detail="Import failed")
+
+        # Without this, imported flows won't run on schedule until a restart
+        if deps.flow_scheduler:
+            try:
+                await deps.flow_scheduler.reload_flows(device_id)
+                logger.info(
+                    f"[API] Reloaded scheduler for device {device_id} after flow import"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[API] Failed to reload scheduler after flow import: {e}"
+                )
         return {"success": True, "message": "Flows imported successfully"}
     except HTTPException:
         raise
