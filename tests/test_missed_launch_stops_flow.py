@@ -171,6 +171,25 @@ def test_good_launch_carries_on(flows, expected):
     assert result.success is True
 
 
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ("** No activities found to run, monkey aborted.\n", False),
+        ("Events injected: 1\n", True),
+        ("", True),
+    ],
+)
+def test_bridge_reports_an_app_that_cannot_be_opened(flows, output, expected):
+    bridge_class = importlib.import_module("core.adb.adb_bridge").ADBBridge
+    bridge = object.__new__(bridge_class)
+    conn = SimpleNamespace(shell=AsyncMock(return_value=output))
+    bridge._resolve_device_connection = AsyncMock(return_value=(conn, "phone"))
+    bridge.dismiss_screensaver = AsyncMock()
+    bridge._ensure_clean_ui_state = AsyncMock(return_value=True)
+    with patch("asyncio.sleep", AsyncMock()):
+        assert asyncio.run(bridge.launch_app("phone", APP)) is expected
+
+
 def test_other_failed_steps_still_follow_stop_on_error(flows):
     phone = Phone(CLIMATE)
     run(flows, phone, [launch(), {"step_type": "tap"}, TAP], stop_on_error=False)

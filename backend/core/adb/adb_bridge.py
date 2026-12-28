@@ -3935,9 +3935,14 @@ class ADBBridge:
             logger.info(f"[ADBBridge] Launching app {package_name} on {device_id}")
 
             # Use monkey to launch app (works without knowing activity name)
-            await conn.shell(
+            output = await conn.shell(
                 f"monkey -p {package_name} -c android.intent.category.LAUNCHER 1"
             )
+            if "No activities found" in (output or ""):
+                logger.error(
+                    f"[ADBBridge] {package_name} is not installed or cannot be opened"
+                )
+                return False
 
             # Wait for app to launch
             await asyncio.sleep(0.5)
