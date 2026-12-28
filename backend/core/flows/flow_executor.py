@@ -5,11 +5,12 @@ Unified execution engine for sensor collection flows
 
 import logging
 import asyncio
+import dataclasses
 import time
 import uuid
 import os
 from pathlib import Path
-from typing import Dict, Any, Optional, TYPE_CHECKING
+from typing import Dict, Any, List, Optional, TYPE_CHECKING
 from datetime import datetime, timezone
 from PIL import Image
 import io
@@ -25,7 +26,7 @@ from .flow_models import (
     StepResult,
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
-from utils import anchored_selector, element_matcher, strict_tap
+from utils import anchored_selector, element_matcher, reading_check, strict_tap
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from . import learned_path
@@ -119,6 +120,7 @@ class FlowExecutor:
             FlowStepType.CONTINUE_LOOP: self._execute_continue_loop,
             # Action execution
             FlowStepType.EXECUTE_ACTION: self._execute_action,
+            FlowStepType.COMPARE_SENSORS: self._execute_compare_sensors,
         }
 
         # Variable context for flow execution (Phase 9)
@@ -166,6 +168,9 @@ class FlowExecutor:
         if strict_tap.contains_strict_tap(flow.steps):
             # A strict tap (#27) is there for its effect, and needs the steps
             # that lead to its screen. Skipping any would report false success.
+            return skippable_steps
+        if reading_check.contains_comparison(flow.steps):
+            # Only readings from the same run can be compared (#27)
             return skippable_steps
         device_id = flow.device_id
 
@@ -247,6 +252,8 @@ class FlowExecutor:
                     capture_time += len(step.sensor_ids) * 1
             elif step_type in {"launch_app", "restart_app"}:
                 nav_time += 5  # App launch takes longer
+            elif step_type == "compare_sensors":
+                nav_time += 5 * len(step.reread_steps or [])
             else:
                 nav_time += 1  # Other steps
 
@@ -524,6 +531,7 @@ class FlowExecutor:
             repair_mode=repair_mode,
             force_execute=force_execute,
         )
+        result.reading_check = reading_check.ReadingCheck.for_steps(flow.steps)
 
         # Track learned screens if learn_mode is enabled
         learned_screens = []
@@ -769,9 +777,13 @@ class FlowExecutor:
 
                 # Execute step with retry
                 try:
+                    check = result.reading_check
+                    failures_before = check.failures if check else 0
                     success = await self._execute_step_with_retry(
                         flow.device_id, step, result
                     )
+                    if check and check.failures > failures_before:
+                        success = False  # Also when it ran inside a conditional
 
                     step_log.success = success
 
@@ -806,6 +818,9 @@ class FlowExecutor:
                                 "executed" if success else "failed"
                             )
 
+                    elif step.step_type == FlowStepType.COMPARE_SENSORS and check:
+                        step_result.details["comparison"] = check.message
+
                     result.step_results.append(step_result)
 
                     if not success:
@@ -821,8 +836,10 @@ class FlowExecutor:
 
                         # After a failed strict tap (#27) the next steps may be
                         # on the wrong screen, so stop there as well.
-                        if flow.stop_on_error or strict_tap.contains_strict_tap(
-                            [step]
+                        if (
+                            flow.stop_on_error
+                            or result.stop_flow
+                            or strict_tap.contains_strict_tap([step])
                         ):
                             logger.info(
                                 f"  Stopping flow (stop_on_error={flow.stop_on_error})"
@@ -940,6 +957,17 @@ class FlowExecutor:
                     step_log.duration_ms = int((time.time() - step_start) * 1000)
                     execution_log.steps.append(step_log)
 
+            unchecked = await self._reject_unchecked_readings(result)
+            if unchecked and result.failed_step is None:
+                result.failed_step = next(
+                    i
+                    for i, step in enumerate(flow.steps)
+                    if reading_check.contains_comparison([step])
+                )
+                result.error_message = result.error_message or (
+                    f"Not published, no comparison ran: {', '.join(unchecked)}"
+                )
+
             # A step that failed without stopping the flow counts as executed, but
             # the flow is then only a partial success
             ran_to_end = result.executed_steps == len(flow.steps)
@@ -1010,6 +1038,9 @@ class FlowExecutor:
             )
 
         finally:
+            # Also after an error or when the flow is cancelled
+            await self._reject_unchecked_readings(result)
+
             # Auto-sleep screen ONLY if the flow ran to the end (don't sleep if it stopped - user might be using it!)
             if flow.auto_sleep_after and (result.success or result.partial_success):
                 # Check if wizard is active on this device - skip sleep if so
@@ -1384,6 +1415,8 @@ class FlowExecutor:
         # A strict tap is sent at most once, also when it is inside a retried
         # conditional or loop (#27)
         strict_taps_before = result.strict_taps_sent
+        check = result.reading_check
+        failures_before = check.failures if check else 0
 
         for attempt in range(max_attempts):
             try:
@@ -1398,6 +1431,7 @@ class FlowExecutor:
                     "go_home",
                     "go_back",
                     "capture_sensors",
+                    "compare_sensors",  # Does not use the screen itself
                 }
                 # Normalize step_type for comparison (lowercase, stripped)
                 normalized_step_type = (
@@ -1469,6 +1503,8 @@ class FlowExecutor:
                 if success:
                     return True
 
+                if result.stop_flow or (check and check.failures > failures_before):
+                    return False  # A comparison is settled, so don't repeat (#27)
                 if result.strict_taps_sent > strict_taps_before:
                     logger.warning("  Not retrying: a strict tap was already sent")
                     return False
@@ -1484,6 +1520,7 @@ class FlowExecutor:
                 logger.error(f"  Step execution error: {e}", exc_info=True)
                 if (
                     attempt == max_attempts - 1
+                    or result.stop_flow
                     or result.strict_taps_sent > strict_taps_before
                 ):
                     result.error_message = str(e)
@@ -2402,6 +2439,9 @@ class FlowExecutor:
                 sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
 
             needs_update, seconds_until = self._sensor_needs_update(sensor, device_id)
+            check = getattr(result, "reading_check", None)
+            if check and check.involves(sensor_id):
+                needs_update = True
 
             if needs_update or result.force_execute:
                 sensors_to_capture.append(sensor_id)
@@ -2572,6 +2612,8 @@ class FlowExecutor:
                             and expected_package
                             and current_package != expected_package
                         ):
+                            if result.reading_again:
+                                raise RuntimeError("the app is not open")
                             logger.info(
                                 f"  Attempting recovery: launching {expected_package}"
                             )
@@ -2615,6 +2657,8 @@ class FlowExecutor:
                     logger.warning(
                         f"  Wrong app in foreground: {current_package} (expected: {expected_package})"
                     )
+                    if result.reading_again:
+                        raise RuntimeError("the app is not open")
 
                     # Try to recover by launching the expected app
                     logger.info(
@@ -2665,7 +2709,7 @@ class FlowExecutor:
             if not screenshot_bytes:
                 logger.error("  Failed to capture screenshot")
                 await self._record_capture_failures(
-                    device_id, sensors_to_capture, "screenshot_failed"
+                    device_id, sensors_to_capture, "screenshot_failed", result
                 )
                 return False
 
@@ -2691,10 +2735,13 @@ class FlowExecutor:
                 )
                 for sid in sensors_to_capture
             )
+            # A comparison needs what is on the screen now (#27)
+            check = getattr(result, "reading_check", None)
+            is_compared = bool(check) and any(map(check.involves, sensors_to_capture))
             snapshot_time = freshness.utcnow()
             ui_elements = await self.adb_bridge.get_ui_elements(
                 device_id,
-                force_refresh=has_age_label or needs_descriptions,
+                force_refresh=has_age_label or needs_descriptions or is_compared,
                 bounds_only=False,
             )
 
@@ -2819,6 +2866,8 @@ class FlowExecutor:
                     # Store in result and session cache
                     result.captured_sensors[sensor_id] = value
                     self._session_captured_sensors[sensor_id] = value  # Cache for dedup
+                    if check and not used_fallback:
+                        check.note(sensor_id, value)
 
                     logger.debug(f"  Captured {sensor.friendly_name}: {value}")
 
@@ -2878,38 +2927,25 @@ class FlowExecutor:
             # Freshness (#26): one clock for this capture. Record before publishing
             # so the state's attributes carry it. No-op for sensors not opted in.
             capture_time = freshness.utcnow()
-            for sensor, value in sensor_updates:
-                freshness_done.add(sensor.sensor_id)
-                freshness.record_success(sensor, now=capture_time, value=value)
-                source_time.record_from_label(sensor, ui_elements, snapshot_time)
+            readings = [
+                reading_check.Reading(
+                    sensor, value, capture_time, ui_elements, snapshot_time
+                )
+                for sensor, value in sensor_updates
+            ]
+            freshness_done.update(sensor.sensor_id for sensor, _ in sensor_updates)
+            if check:
+                readings, rejected = check.split(readings)
+                for reading, reason in rejected:
+                    await self._reject_readings([reading], reason, result)
             for sensor, reason in failed_reads:
                 freshness_done.add(sensor.sensor_id)
+                if check:
+                    check.note_failure(sensor.sensor_id)
                 if freshness.record_failure(sensor, reason, now=capture_time):
                     await self._persist_failed_read(sensor)
 
-            # 4. Ensure MQTT discovery is published before state (auto-recreates deleted entities)
-            if sensor_updates:
-                for sensor, _ in sensor_updates:
-                    try:
-                        await self.mqtt_manager.publish_discovery(sensor)
-                    except Exception as e:
-                        logger.debug(f"  Discovery publish for {sensor.sensor_id}: {e}")
-
-            # 5. Batch publish all sensor states at once (20-30% faster)
-            if sensor_updates:
-                batch_result = await self.mqtt_manager.publish_state_batch(
-                    sensor_updates
-                )
-                logger.debug(
-                    f"  Batch published {batch_result['success']}/{len(sensor_updates)} sensors to MQTT"
-                )
-
-                # 6. Persist captured sensor values to disk (fixes stale current_value issue)
-                for sensor, value in sensor_updates:
-                    sensor.current_value = str(value) if value is not None else None
-                    sensor.last_updated = capture_time
-                    self.sensor_manager.update_sensor(sensor)
-                    logger.debug(f"  Persisted {sensor.friendly_name} = {value}")
+            await self._publish_readings(readings)
 
             # Log capture results
             fresh_count = len(sensor_updates)
@@ -2943,8 +2979,150 @@ class FlowExecutor:
                 device_id,
                 [sid for sid in sensors_to_capture if sid not in freshness_done],
                 f"{freshness.REASON_CAPTURE_ERROR}: {e}",
+                result,
             )
             return False
+
+    async def _publish_readings(self, readings) -> None:
+        """Record, publish and save what was read (freshness goes out with it)."""
+        for r in readings:
+            freshness.record_success(r.sensor, now=r.capture_time, value=r.value)
+            source_time.record_from_label(r.sensor, r.ui_elements, r.snapshot_time)
+
+        # Ensure MQTT discovery is published before state (auto-recreates deleted entities)
+        for r in readings:
+            try:
+                await self.mqtt_manager.publish_discovery(r.sensor)
+            except Exception as e:
+                logger.debug(f"  Discovery publish for {r.sensor.sensor_id}: {e}")
+
+        # Batch publish all sensor states at once (20-30% faster)
+        if readings:
+            batch_result = await self.mqtt_manager.publish_state_batch(
+                [(r.sensor, r.value) for r in readings]
+            )
+            logger.debug(
+                f"  Batch published {batch_result['success']}/{len(readings)} sensors to MQTT"
+            )
+
+        # Persist captured sensor values to disk (fixes stale current_value issue)
+        for r in readings:
+            r.sensor.current_value = str(r.value) if r.value is not None else None
+            r.sensor.last_updated = r.capture_time
+            self.sensor_manager.update_sensor(r.sensor)
+            logger.debug(f"  Persisted {r.sensor.friendly_name} = {r.value}")
+
+    async def _reject_readings(self, readings, reason: str, result) -> None:
+        """Readings that must not be published count as failed reads (#27)."""
+        now = freshness.utcnow()
+        for r in readings:
+            logger.warning(f"  Not publishing {r.sensor.friendly_name}: {reason}")
+            self._forget_reading(r.sensor.sensor_id, result)
+        for r in self._with_current_sensors(readings):
+            if freshness.record_failure(r.sensor, reason, now=now):
+                await self._persist_failed_read(r.sensor)
+
+    def _forget_reading(self, sensor_id: str, result) -> None:
+        """A value that was not published must not show up in the results."""
+        result.captured_sensors.pop(sensor_id, None)
+        self._session_captured_sensors.pop(sensor_id, None)
+        for step_result in result.step_results:
+            step_result.details.get("sensors", {}).pop(sensor_id, None)
+
+    def _with_current_sensors(self, readings) -> list:
+        """The sensors may have been edited or deleted while they were held back."""
+        current = []
+        for r in readings:
+            sensor = self.sensor_manager.get_sensor(
+                r.sensor.device_id, r.sensor.sensor_id
+            )
+            if sensor:
+                current.append(dataclasses.replace(r, sensor=sensor))
+        return current
+
+    async def _reject_unchecked_readings(self, result) -> List[str]:
+        """At the end of a flow: readings whose comparison was never reached."""
+        if not result.reading_check:
+            return []
+        readings = result.reading_check.take_unchecked()
+        await self._reject_readings(
+            readings, reading_check.REASON_NOT_COMPARED, result
+        )
+        return [r.sensor.sensor_id for r in readings]
+
+    async def _execute_compare_sensors(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """
+        Publish the dependent readings only if the others agree (#27).
+
+        See utils/reading_check.py. Fails if they do not, but the flow goes on,
+        unless the way back for a second reading failed: then the phone may be on
+        any screen.
+        """
+        check = result.reading_check
+        if check is None:  # Run on its own, so nothing was read
+            check = result.reading_check = reading_check.ReadingCheck([step])
+        if check.is_decided(step):  # In a loop: once per run
+            return check.agreed(step)
+
+        reason, message = check.compare(step)
+        dropped = []
+        try:
+            if reason == reading_check.REASON_DISAGREE and step.reread_steps:
+                logger.info(f"  {message}, reading them once more")
+                dropped = check.start_reread(step)
+                result.reading_again = True
+                await self._read_again(device_id, step, result)
+                reason, message = check.compare(step)
+        finally:
+            result.reading_again = False
+            # Also if reading again failed: nothing may stay held back
+            held = check.decide(step, reason, message)
+            again = {r.sensor.sensor_id for r in held}
+            if reason:
+                await self._reject_readings(held, reason, result)
+            # Read next to values that did not agree, and not read again since
+            for r in dropped:
+                sensor_id = r.sensor.sensor_id
+                if check.is_missed(sensor_id):  # Already counted as failed
+                    self._forget_reading(sensor_id, result)
+                elif sensor_id not in again:
+                    await self._reject_readings(
+                        [r], reason or reading_check.REASON_DISAGREE, result
+                    )
+        logger.info(f"  {message}")
+        if reason:
+            result.error_message = result.error_message or message
+            return False
+        await self._publish_readings(self._with_current_sensors(held))
+        return True
+
+    async def _read_again(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> None:
+        last = step.reread_steps[-1]
+        for nested in step.reread_steps:
+            for sensor_id in nested.sensor_ids or []:
+                self._session_captured_sensors.pop(sensor_id, None)
+            try:
+                success = await self._execute_single_step(device_id, nested, result)
+            except strict_tap.StrictTapError:
+                result.stop_flow = True
+                raise
+            if nested.step_type == FlowStepType.CAPTURE_SENSORS:
+                # Judged by the comparison. Without a value there is no need to go
+                # on, but the next steps of the flow expect the last screen.
+                if nested is not last and any(
+                    map(result.reading_check.is_missed, step.compare_sensor_ids)
+                ):
+                    result.stop_flow = True
+                    return
+            elif not success:
+                result.stop_flow = True
+                raise strict_tap.StrictTapError(
+                    f"could not go back to read again ({nested.step_type} failed)"
+                )
 
     async def _persist_failed_read(self, sensor) -> None:
         """Save and publish freshness after a failed read (#26). State is not
@@ -2961,11 +3139,14 @@ class FlowExecutor:
             logger.debug(f"  Attribute publish for {sensor.sensor_id}: {e}")
 
     async def _record_capture_failures(
-        self, device_id: str, sensor_ids, reason: str
+        self, device_id: str, sensor_ids, reason: str, result
     ) -> None:
         """Mark opted-in sensors failed when the whole capture failed (#26)."""
         now = freshness.utcnow()
+        check = getattr(result, "reading_check", None)
         for sensor_id in sensor_ids or []:
+            if check:
+                check.note_failure(sensor_id)
             try:
                 sensor = self.sensor_manager.get_sensor(device_id, sensor_id)
                 if not sensor:

@@ -378,6 +378,7 @@ export class FlowStepManager {
             'go_home': '🏠 Home',
             'execute_action': '⚡ Action',
             'capture_sensors': '📊 Capture Sensor',
+            'compare_sensors': '⚖️ Compare Readings',
             'stitch_capture': '📸 Stitch Capture'
         };
         return types[stepType] || stepType;
@@ -412,6 +413,8 @@ export class FlowStepManager {
                 const sensorType = step.sensor_type || 'unknown';
                 const sensorName = step.sensor_name || 'unnamed';
                 return `Capture ${sensorType} sensor: "${sensorName}"`;
+            case 'compare_sensors':
+                return `Publish ${(step.dependent_sensor_ids || []).join(', ')} only if ${(step.compare_sensor_ids || []).join(' and ')} agree`;
             default:
                 return step.step_type;
         }
