@@ -521,8 +521,10 @@ def test_cleanup_deletes_nothing_when_the_merged_file_cannot_be_saved(
     before = [p.read_bytes() for p in paths]
 
     with patch("os.replace", side_effect=OSError("disk full")):
-        with pytest.raises(Exception, match="disk full"):
+        with pytest.raises(backend.migration.HTTPException) as error:
             cleanup(backend, manager)
+    # Not str(error): older Starlette leaves it empty
+    assert "disk full" in error.value.detail
 
     assert [p.read_bytes() for p in paths] == before
 
