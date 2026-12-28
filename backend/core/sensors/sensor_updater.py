@@ -13,7 +13,7 @@ from .sensor_manager import SensorManager
 from .text_extractor import TextExtractor
 from core.mqtt.mqtt_manager import MQTTManager
 from services.sensor_publish import sensor_attributes
-from . import freshness
+from . import freshness, source_time
 from utils import anchored_selector
 
 logger = logging.getLogger(__name__)
@@ -267,10 +267,16 @@ class SensorUpdater:
                     await asyncio.sleep(min_interval)
                     continue
 
-                # Extract UI elements (bounds_only=True for 30-40% faster parsing)
+                # Extract UI elements (bounds_only=True for 30-40% faster parsing).
+                # An age label (#26) can be a content_desc, which needs the full dump.
+                # It counts from the moment of the dump, so not a cached one either.
+                has_age_label = any(source_time.uses_label(s) for s in enabled_sensors)
                 try:
+                    snapshot_time = freshness.utcnow()
                     ui_elements = await self.adb_bridge.get_ui_elements(
-                        device_id, bounds_only=True
+                        device_id,
+                        force_refresh=has_age_label,
+                        bounds_only=not has_age_label,
                     )
                     logger.debug(
                         f"[SensorUpdater] {device_id}: Extracted {len(ui_elements)} UI elements (fast mode)"
@@ -285,7 +291,9 @@ class SensorUpdater:
                 # Update each sensor
                 for sensor in enabled_sensors:
                     try:
-                        await self._update_sensor(sensor, screenshot_bytes, ui_elements)
+                        await self._update_sensor(
+                            sensor, screenshot_bytes, ui_elements, snapshot_time
+                        )
                     except Exception as e:
                         logger.error(
                             f"[SensorUpdater] {device_id}: Failed to update sensor {sensor.sensor_id}: {e}"
@@ -311,7 +319,9 @@ class SensorUpdater:
         self.sensor_manager.update_sensor(sensor)
         await self.mqtt_manager.publish_attributes(sensor, sensor_attributes(sensor))
 
-    async def _update_sensor(self, sensor, screenshot_bytes, ui_elements):
+    async def _update_sensor(
+        self, sensor, screenshot_bytes, ui_elements, snapshot_time=None
+    ):
         """Update a single sensor and publish to MQTT"""
         used_fallback = False
         try:
@@ -402,6 +412,9 @@ class SensorUpdater:
             # Publish to MQTT
             capture_time = freshness.utcnow()
             freshness.record_success(sensor, now=capture_time, value=extracted_value)
+            source_time.record_from_label(
+                sensor, ui_elements, snapshot_time or capture_time
+            )
             attributes = {
                 "last_updated": datetime.now().isoformat(),
                 "source_element": sensor.source.element_resource_id,

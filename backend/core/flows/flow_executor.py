@@ -30,7 +30,7 @@ from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
 from core.navigation_manager import NavigationManager
-from core.sensors import freshness
+from core.sensors import freshness, source_time
 from services.sensor_publish import sensor_attributes
 from ml_components.navigation_models import compute_screen_id, extract_ui_landmarks
 
@@ -2533,8 +2533,18 @@ class FlowExecutor:
 
             # 2. Get UI elements with FULL info for smart element detection
             # (not bounds_only - we need resource_id, text, class for smart matching)
+            # An age label (#26) counts from the moment of the dump, so for those
+            # sensors a dump cached by an earlier step will not do.
+            has_age_label = any(
+                source_time.uses_label(
+                    self.sensor_manager.get_sensor(device_id, sid)
+                    or self._find_sensor_by_stable_id(device_id, sid)
+                )
+                for sid in sensors_to_capture
+            )
+            snapshot_time = freshness.utcnow()
             ui_elements = await self.adb_bridge.get_ui_elements(
-                device_id, bounds_only=False
+                device_id, force_refresh=has_age_label, bounds_only=False
             )
 
             # 3. Extract each sensor and collect for batch publishing
@@ -2715,6 +2725,7 @@ class FlowExecutor:
             for sensor, value in sensor_updates:
                 freshness_done.add(sensor.sensor_id)
                 freshness.record_success(sensor, now=capture_time, value=value)
+                source_time.record_from_label(sensor, ui_elements, snapshot_time)
             for sensor, reason in failed_reads:
                 freshness_done.add(sensor.sensor_id)
                 if freshness.record_failure(sensor, reason, now=capture_time):

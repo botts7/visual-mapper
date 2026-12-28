@@ -5,6 +5,7 @@ Version: 0.0.4 (Phase 3)
 Pydantic models for sensor definitions and text extraction.
 """
 
+import re
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
@@ -305,7 +306,22 @@ class SensorDefinition(BaseModel):
         False,
         description="Track last attempt, last success and source time separately",
     )
+    source_time_pattern: Optional[str] = Field(
+        None,
+        description="Regex for the app's age label (whole text), fills source_time",
+    )
     freshness: Optional[SensorFreshness] = None
+
+    @field_validator("source_time_pattern")
+    @classmethod
+    def validate_source_time_pattern(cls, v):
+        if not v or not v.strip():
+            return None
+        try:
+            re.compile(v)
+        except re.error as e:
+            raise ValueError(f"source_time_pattern is not a valid regex: {e}") from e
+        return v
 
     # Current State (saved with the sensor, so it survives a restart)
     current_value: Optional[str] = None

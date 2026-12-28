@@ -31,13 +31,17 @@ def at(hhmm):
     return datetime(2026, 1, 15, h, m, tzinfo=timezone.utc)
 
 
-@pytest.fixture
-def env(monkeypatch, tmp_path):
+@pytest.fixture(scope="module")
+def modules():
+    """Loaded once per file: reloading native libraries for every test is slow
+    and can crash Python on Windows."""
     backend = Path(__file__).resolve().parents[1] / "backend"
-    monkeypatch.syspath_prepend(str(backend))
     package = ModuleType("_freshness_tests")
     package.__path__ = [str(backend / "core" / "flows")]
-    with patch.dict(sys.modules, {package.__name__: package}):
+    with pytest.MonkeyPatch.context() as mp, patch.dict(
+        sys.modules, {package.__name__: package}
+    ):
+        mp.syspath_prepend(str(backend))
         executor = importlib.import_module(f"{package.__name__}.flow_executor")
         models = importlib.import_module(f"{package.__name__}.flow_models")
         freshness = importlib.import_module("core.sensors.freshness")
@@ -45,17 +49,25 @@ def env(monkeypatch, tmp_path):
         sensor_manager = importlib.import_module("core.sensors.sensor_manager")
         publish = importlib.import_module("services.sensor_publish")
         extractor = importlib.import_module("core.sensors.text_extractor")
-        yield SimpleNamespace(
+        yield dict(
             executor=executor,
             models=models,
             freshness=freshness,
             sensor_models=sensor_models,
             publish=publish,
             extractor=extractor.TextExtractor(),
-            data_dir=tmp_path,
-            new_manager=lambda: sensor_manager.SensorManager(str(tmp_path)),
-            monkeypatch=monkeypatch,
+            sensor_manager=sensor_manager,
         )
+
+
+@pytest.fixture
+def env(modules, monkeypatch, tmp_path):
+    return SimpleNamespace(
+        **modules,
+        data_dir=tmp_path,
+        new_manager=lambda: modules["sensor_manager"].SensorManager(str(tmp_path)),
+        monkeypatch=monkeypatch,
+    )
 
 
 def make_sensor(env, sensor_id="soc", track=True):

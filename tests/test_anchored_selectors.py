@@ -55,13 +55,15 @@ def seat_overview(range_in_card=True):
     ]
 
 
-@pytest.fixture
-def vm(monkeypatch):
+@pytest.fixture(scope="module")
+def vm():
     backend = Path(__file__).resolve().parents[1] / "backend"
-    monkeypatch.syspath_prepend(str(backend))
     package = ModuleType("_anchored_tests")
     package.__path__ = [str(backend / "core" / "flows")]
-    with patch.dict(sys.modules, {package.__name__: package}):
+    with pytest.MonkeyPatch.context() as mp, patch.dict(
+        sys.modules, {package.__name__: package}
+    ):
+        mp.syspath_prepend(str(backend))
         yield SimpleNamespace(
             executor=importlib.import_module(f"{package.__name__}.flow_executor"),
             models=importlib.import_module(f"{package.__name__}.flow_models"),
