@@ -1028,7 +1028,7 @@ class FlowExecutor:
                     logger.debug(f"  [Backtrack] No navigation to backtrack (depth=0)")
 
             # Save updated flow state
-            self.flow_manager.update_flow(flow)
+            self.flow_manager.save_run_state(flow)
 
         except Exception as e:
             result.success = False
@@ -1265,7 +1265,7 @@ class FlowExecutor:
                     flow.failure_count += 1
                     flow.last_success = False
                     flow.last_error = result.error_message
-                self.flow_manager.update_flow(flow)
+                self.flow_manager.save_run_state(flow)
 
             logger.info(
                 f"[FlowExecutor] Consolidated execution completed: "

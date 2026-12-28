@@ -248,6 +248,17 @@ class FlowStep(BaseModel):
         return self
 
 
+# Fields of a flow that change when it runs, not when someone edits it
+RUN_STATE_FIELDS = (
+    "last_executed",
+    "last_success",
+    "last_error",
+    "execution_count",
+    "success_count",
+    "failure_count",
+)
+
+
 class SensorCollectionFlow(BaseModel):
     """
     Advanced flow for collecting multiple sensors efficiently
