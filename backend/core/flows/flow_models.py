@@ -179,6 +179,12 @@ class FlowStep(BaseModel):
     expected_screen_id: Optional[str] = Field(
         None, description="Screen ID this step should start on (from navigation graph)"
     )
+    target_screen_id: Optional[str] = Field(
+        None,
+        description="Screen a strict tap or go_back must open (from navigation "
+        "graph). The step then also needs to start on expected_screen_id, and the "
+        "flow stops if either is wrong",
+    )
     navigation_required: bool = Field(
         False, description="If true, navigate to expected_screen_id before executing"
     )
@@ -203,6 +209,13 @@ class FlowStep(BaseModel):
         """Refuse a bad pattern or strict tap when saving, not in the car (#27)."""
         if self.strict:
             element_matcher.check_strict(self.element)
+        if self.target_screen_id:
+            if not (self.expected_screen_id and self.screen_package):
+                raise ValueError(
+                    "target_screen_id needs expected_screen_id and screen_package"
+                )
+            if not (self.step_type == "go_back" or self.strict):
+                raise ValueError("target_screen_id needs a strict tap or go_back")
         for spec in (
             self.element,
             self.validation_element,

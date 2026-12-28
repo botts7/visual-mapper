@@ -1521,7 +1521,8 @@ class FlowRecorder {
             const payload = {
                 before_activity: beforeScreen.activity.activity,
                 before_package: beforeScreen.activity.package,
-                before_ui_elements: this.screenshotMetadata?.elements || [],
+                // Not screenshotMetadata: it already shows the screen after the action
+                before_ui_elements: [],
                 after_activity: afterScreen.activity.activity,
                 after_package: afterScreen.activity.package,
                 after_ui_elements: [],  // Will be populated after next screenshot

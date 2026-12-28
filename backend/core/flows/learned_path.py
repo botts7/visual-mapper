@@ -65,10 +65,13 @@ def can_replay(graph, transition) -> bool:
     Back and Home are safe anywhere. Everything else needs a screen known by more
     than its activity, because tabs often share one, and a tap needs an element.
     """
-    action = transition.action
     source = graph.screens.get(transition.source_screen_id)
     if source is None or transition.target_screen_id not in graph.screens:
         return False
+    return _can_check(transition.action, source)
+
+
+def _can_check(action, source) -> bool:
     if action.action_type in _KEYCODES:
         return True
     if not source.ui_landmarks:
@@ -142,7 +145,9 @@ async def _wait_for(
     return None
 
 
-async def _perform(adb_bridge, device_id: str, package: str, action, source) -> None:
+async def _perform(
+    adb_bridge, device_id: str, package: str, action, source, before_input
+) -> None:
     kind = action.action_type
     if kind == "tap":
 
@@ -155,8 +160,10 @@ async def _perform(adb_bridge, device_id: str, package: str, action, source) -> 
         x, y = await strict_tap.locate(
             adb_bridge, device_id, tap_spec(action), still_there
         )
+        before_input()
         await adb_bridge.tap(device_id, x, y)
     elif kind == "swipe":
+        before_input()
         await adb_bridge.swipe(
             device_id,
             action.start_x,
@@ -166,7 +173,43 @@ async def _perform(adb_bridge, device_id: str, package: str, action, source) -> 
             duration=300,
         )
     else:
+        before_input()
         await adb_bridge.keyevent(device_id, _KEYCODES.get(kind, action.keycode))
+
+
+async def run_step(
+    adb_bridge,
+    device_id: str,
+    package: str,
+    action,
+    source,
+    target,
+    is_reached: Optional[Callable[[Screen], bool]] = None,
+    before_input: Callable[[], None] = lambda: None,
+) -> bool:
+    """
+    One learned step, from the screen `source` to the screen `target`.
+
+    Args:
+        is_reached: What counts as arriving, if not the exact target screen
+        before_input: Called right before the phone gets the tap, swipe or key
+
+    Returns:
+        Whether the screen it should open is there
+
+    Raises:
+        ReplayStopped, StrictTapError: Nothing was sent to the phone
+    """
+    if not _can_check(action, source):
+        raise ReplayStopped("it can't be checked")
+    screen = await _wait_for(adb_bridge, device_id, package, lambda s: s.shows(source))
+    if screen is None:
+        raise ReplayStopped("not on the screen it was learned on")
+    if screen.shows(target):
+        raise ReplayStopped("can't tell this screen from the next one")
+    await _perform(adb_bridge, device_id, package, action, source, before_input)
+    is_shown = is_reached or (lambda s: s.shows(target))
+    return await _wait_for(adb_bridge, device_id, package, is_shown) is not None
 
 
 async def replay(
@@ -198,14 +241,15 @@ async def replay(
         try:
             if not can_replay(graph, transition):
                 raise ReplayStopped("it can't be checked")
-            screen = await _wait_for(
-                adb_bridge, device_id, package, lambda s: s.shows(source)
+            arrived = await run_step(
+                adb_bridge,
+                device_id,
+                package,
+                transition.action,
+                source,
+                target,
+                is_reached if number == count else None,
             )
-            if screen is None:
-                raise ReplayStopped("not on the screen it was learned on")
-            if screen.shows(target):
-                raise ReplayStopped("can't tell this screen from the next one")
-            await _perform(adb_bridge, device_id, package, transition.action, source)
         except (ReplayStopped, strict_tap.StrictTapError) as e:
             logger.warning(f"[LearnedPath] Step {number}/{count} not run: {e}")
             return False
@@ -213,12 +257,6 @@ async def replay(
             logger.error(f"[LearnedPath] Step {number}/{count} failed: {e}")
             return False
 
-        is_shown = (
-            is_reached
-            if number == count and is_reached
-            else (lambda s: s.shows(target))
-        )
-        arrived = await _wait_for(adb_bridge, device_id, package, is_shown) is not None
         navigation_manager.update_transition_stats(
             package, transition.transition_id, success=arrived
         )

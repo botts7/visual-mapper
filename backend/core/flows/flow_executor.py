@@ -31,6 +31,7 @@ from utils.error_handler import classify_error, get_error_with_hint
 from . import learned_path
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
 from core.navigation_manager import NavigationManager
+from ml_components.navigation_models import TransitionAction
 from core.sensors import freshness, source_time
 from services.sensor_publish import sensor_attributes
 
@@ -1810,6 +1811,8 @@ class FlowExecutor:
         If step description suggests navigation (contains 'Navigate to'),
         verifies the screen changed after tap.
         """
+        if getattr(step, "target_screen_id", None):
+            return await self._execute_learned_step(device_id, step, result)
         if getattr(step, "strict", False):
             return await self._execute_strict_tap(device_id, step, result)
 
@@ -1959,6 +1962,56 @@ class FlowExecutor:
             except Exception as e:
                 logger.debug(f"  Could not verify navigation: {e}")
 
+        return True
+
+    async def _execute_learned_step(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """
+        Tap or Back between two learned screens, as in a Smart Flow.
+
+        Sent at most once, and only on expected_screen_id. Anything else than
+        ending up on target_screen_id ends the flow (see learned_path.py).
+        """
+        package = step.screen_package
+        graph = self.navigation_manager and self.navigation_manager.get_graph(package)
+        screens = graph.screens if graph else {}
+        source = screens.get(step.expected_screen_id)
+        target = screens.get(step.target_screen_id)
+        if not source or not target:
+            raise strict_tap.StrictTapError(
+                "its screens are no longer learned, generate the flow again"
+            )
+
+        spec = step.element or {}
+        action = TransitionAction(
+            action_type=step.step_type,
+            element_resource_id=element_matcher.get(spec, "resource_id"),
+            element_text=element_matcher.get(spec, "text"),
+            element_content_desc=element_matcher.get(spec, "content_desc"),
+            element_class=element_matcher.get(spec, "class"),
+        )
+
+        def count_input():
+            # Counted first: an input that raises may still have reached the device
+            result.strict_taps_sent += 1
+
+        try:
+            arrived = await learned_path.run_step(
+                self.adb_bridge,
+                device_id,
+                package,
+                action,
+                source,
+                target,
+                before_input=count_input,
+            )
+        except learned_path.ReplayStopped as e:
+            raise strict_tap.StrictTapError(str(e)) from e
+        if not arrived:
+            raise strict_tap.StrictTapError(
+                f"{target.display_name or target.activity} did not open"
+            )
         return True
 
     async def _execute_strict_tap(
@@ -3068,6 +3121,8 @@ class FlowExecutor:
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
     ) -> bool:
         """Press back button"""
+        if getattr(step, "target_screen_id", None):
+            return await self._execute_learned_step(device_id, step, result)
         logger.debug("  Pressing back button")
         await self.adb_bridge.keyevent(device_id, "KEYCODE_BACK")
         return True

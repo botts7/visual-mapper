@@ -29,6 +29,7 @@ from ml_components.navigation_models import (
     extract_ui_landmarks,
     generate_transition_id,
 )
+from utils import tapped_element
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,22 @@ def _names_element(action: TransitionAction) -> bool:
         action.element_text
         or action.element_content_desc
         or action.element_resource_id
+    )
+
+
+def _with_element(action: TransitionAction, ui_elements: List[Dict]):
+    """The same tap with the element it pressed, if that is clear."""
+    spec = tapped_element.find(ui_elements, action.x, action.y)
+    if not spec:
+        logger.info("[NavigationManager] Learned a tap, but not on which element")
+        return action
+    return action.model_copy(
+        update={
+            "element_resource_id": spec.get("resource_id"),
+            "element_text": spec.get("text"),
+            "element_content_desc": spec.get("content_desc"),
+            "element_class": spec.get("class"),
+        }
     )
 
 
@@ -610,7 +627,9 @@ class NavigationManager:
     # Learning Methods
     # =========================================================================
 
-    def learn_from_transition(self, request: LearnTransitionRequest) -> bool:
+    def learn_from_transition(
+        self, request: LearnTransitionRequest
+    ) -> Optional[ScreenTransition]:
         """
         Learn from an observed screen transition
 
@@ -620,10 +639,13 @@ class NavigationManager:
             request: LearnTransitionRequest with before/after state
 
         Returns:
-            True if learning was successful
+            The learned transition, or None if learning failed
         """
         try:
             package = request.before_package
+            action = request.action
+            if action.action_type == "tap" and not _names_element(action):
+                action = _with_element(action, request.before_ui_elements)
 
             # Add/update source screen
             source_screen = self.add_screen(
@@ -642,11 +664,11 @@ class NavigationManager:
             )
 
             # Add transition
-            self.add_transition(
+            transition = self.add_transition(
                 package=package,
                 source_screen_id=source_screen.screen_id,
                 target_screen_id=target_screen.screen_id,
-                action=request.action,
+                action=action,
                 learned_from="recording",
             )
 
@@ -654,13 +676,13 @@ class NavigationManager:
                 f"[NavigationManager] Learned transition: "
                 f"{source_screen.display_name} -> {target_screen.display_name}"
             )
-            return True
+            return transition
 
         except Exception as e:
             logger.error(
                 f"[NavigationManager] Failed to learn transition: {e}", exc_info=True
             )
-            return False
+            return None
 
     def set_home_screen(
         self, package: str, activity: str, ui_elements: List[Dict] = None
