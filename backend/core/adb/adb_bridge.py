@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 
 from .adb_manager import ADBManager
 from .base_connection import BaseADBConnection
+from .screensaver import is_dreaming, screensaver_active, stop_screensaver
 from ml_components.playstore_icon_scraper import PlayStoreIconScraper
 from .adb_helpers import PersistentADBShell, PersistentShellPool
 from .adb_mdns import (
@@ -2256,35 +2257,9 @@ class ADBBridge:
             # Step 1: Dismiss screensaver/daydream if active
             # This is critical - screensaver blocks wake and unlock
             try:
-                # Check if dreaming (screensaver active)
-                power_state = await conn.shell(
-                    "dumpsys power | grep -E 'mWakefulness|Dreaming'"
-                )
-                if "Dreaming" in power_state or "mWakefulness=Dreaming" in power_state:
+                if await screensaver_active(conn):
                     logger.info(f"[ADBBridge] Screensaver active, dismissing...")
-                    # Method 1: Send BACK to exit screensaver
-                    await conn.shell("input keyevent 4")  # KEYCODE_BACK
-                    await asyncio.sleep(0.2)
-                    # Method 2: Force-stop common screensaver packages
-                    screensaver_packages = [
-                        "com.android.dreams.basic",
-                        "com.google.android.deskclock",
-                        "com.neilturner.aerialviews",  # Aerial Views screensaver
-                        "com.amazon.bueller.photos",  # Amazon Fire TV screensaver
-                        "com.android.systemui.Screensaver",
-                    ]
-                    for pkg in screensaver_packages:
-                        try:
-                            await conn.shell(f"am force-stop {pkg}")
-                        except Exception as e:
-                            logger.debug(f"[ADBBridge] Could not force-stop {pkg}: {e}")
-                    await asyncio.sleep(0.3)
-                    # Method 3: Use service call to stop dream
-                    try:
-                        await conn.shell("service call dreams 5")  # stopDream
-                    except Exception as e:
-                        logger.debug(f"[ADBBridge] Could not stop dream service: {e}")
-                    await asyncio.sleep(0.2)
+                    await stop_screensaver(conn)
             except Exception as e:
                 logger.debug(f"[ADBBridge] Screensaver dismiss attempt: {e}")
 
@@ -3230,7 +3205,7 @@ class ADBBridge:
                 return "SCREEN_OFF"
 
             # 2. Check if dreaming (screensaver)
-            if "mWakefulness=Dreaming" in power_state:
+            if is_dreaming(power_state):
                 logger.debug(f"[ADBBridge] Samsung state: DREAMING")
                 return "DREAMING"
 
@@ -3769,7 +3744,7 @@ class ADBBridge:
 
     async def dismiss_screensaver(self, device_id: str) -> bool:
         """
-        Forcefully dismiss any active screensaver/daydream.
+        Dismiss any active screensaver/daydream and return to the launcher.
 
         Args:
             device_id: Device identifier
@@ -3782,51 +3757,29 @@ class ADBBridge:
             return False
 
         try:
-            # Check if dreaming
-            power_state = await conn.shell(
-                "dumpsys power | grep -E 'mWakefulness|Dreaming'"
-            )
-            if "Dreaming" in power_state or "mWakefulness=Dreaming" in power_state:
+            if await screensaver_active(conn):
                 logger.info(f"[ADBBridge] Dismissing active screensaver on {device_id}")
+                dismissed = await stop_screensaver(conn)
 
-                # Method 1: Stop dream service
-                try:
-                    await conn.shell("service call dreams 5")  # stopDream
-                except Exception as e:
-                    logger.debug(f"[ADBBridge] Stop dream service failed: {e}")
-
-                # Method 2: Force-stop known screensaver packages
-                screensaver_packages = [
-                    "com.neilturner.aerialviews",
-                    "com.android.dreams.basic",
-                    "com.google.android.deskclock",
-                    "com.amazon.bueller.photos",
-                ]
-                for pkg in screensaver_packages:
-                    try:
-                        await conn.shell(f"am force-stop {pkg}")
-                    except Exception as e:
-                        logger.debug(f"[ADBBridge] Force-stop {pkg} failed: {e}")
-
-                # Method 3: Close system dialogs first (prevents NotificationShade on Samsung)
+                # Close system dialogs first (prevents NotificationShade on Samsung)
                 await conn.shell(
                     "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS"
                 )
                 await asyncio.sleep(0.2)
 
-                # Method 4: Collapse status bar explicitly
+                # Collapse status bar explicitly
                 await conn.shell("cmd statusbar collapse")
                 await asyncio.sleep(0.2)
 
-                # Method 5: HOME key to return to launcher
+                # HOME key to return to launcher
                 await conn.shell("input keyevent 3")  # HOME
                 await asyncio.sleep(0.5)
 
-                # Method 6: Final cleanup - collapse again in case HOME triggered notifications
+                # Final cleanup - collapse again in case HOME triggered notifications
                 await conn.shell("cmd statusbar collapse")
                 await asyncio.sleep(0.2)
 
-                return True
+                return dismissed
             return True
         except Exception as e:
             logger.debug(f"[ADBBridge] Error dismissing screensaver: {e}")
@@ -3853,6 +3806,11 @@ class ADBBridge:
         try:
             # Dismiss any active screensaver first
             await self.dismiss_screensaver(device_id)
+
+            # Close an open notification shade. Samsung reports it like the lock
+            # screen, which would start the unlock flow on an unlocked phone.
+            await conn.shell("cmd statusbar collapse")
+            await asyncio.sleep(0.5)
 
             # Aggressively clear any UI overlays before launching app
             # Samsung tablets often have persistent notification shade issues
