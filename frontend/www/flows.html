@@ -693,6 +693,7 @@
 
     <script type="module">
         import FlowManager from './js/modules/flow-manager.js?v=0.0.6.1';
+        import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from "./js/modules/strict-tap-hint.js?v=0.4.14-beta.2";  // Double quotes: the pre-commit hook updates only these
 
         // Toast notification helper
         function showToast(message, type = 'info') {
@@ -2300,8 +2301,10 @@
                     <div class="step-fields">
                         ${renderStepFields(step, index)}
                     </div>
+                    ${strictTapHintHtml(step)}
                 </div>
-            `).join('');
+            `).join('') + strictTapNoteHtml(steps);
+            bindStrictTapHints(stepsContainer, 'data-step-index', index => steps[index]);
         }
 
         function renderStepFields(step, index) {

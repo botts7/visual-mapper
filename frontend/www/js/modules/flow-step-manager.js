@@ -7,6 +7,8 @@
  * v0.0.6: Add move up/down buttons for reordering steps
  */
 
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.14-beta.2';
+
 export class FlowStepManager {
     constructor(stepsListElement) {
         this.stepsList = stepsListElement;
@@ -193,6 +195,7 @@ export class FlowStepManager {
                     <div class="step-content">
                         <div class="step-description">${this.escapeHtml(step.description || FlowStepManager.generateStepDescription(step))}</div>
                         ${warningHtml}
+                        ${strictTapHintHtml(step)}
                     </div>
                     <div class="step-actions">
                         ${editBtn}
@@ -213,7 +216,10 @@ export class FlowStepManager {
             }
         });
 
+        this.stepsList?.insertAdjacentHTML('beforeend', strictTapNoteHtml(steps));
+
         // Bind click handlers after rendering
+        bindStrictTapHints(this.stepsList, 'data-step-index', index => steps[index]);
         this.updateMoveButtons();
         this.bindFixButtons();
         this.bindEditButtons();
