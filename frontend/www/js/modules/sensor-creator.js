@@ -128,6 +128,7 @@ class SensorCreator {
         // Dialog is reused: a new sensor starts with freshness tracking off
         document.getElementById('trackFreshness').checked = false;
         document.getElementById('sourceTimePattern').value = '';
+        this._loadSourceTimeSensors(null);
 
         // Apply pre-fill options from suggestions (override defaults)
         if (options.name) {
@@ -351,6 +352,11 @@ class SensorCreator {
                         <input type="text" id="sourceTimePattern" placeholder="e.g., Letzte Aktualisierung:.*" class="form-input">
                         <small style="color: var(--text-secondary); font-size: 12px;">Regex for a label like "Updated 4 minutes ago" on the same screen. Fills source time. German and English.</small>
                     </div>
+                    <div class="form-group">
+                        <label class="form-label" for="sourceTimeSensor">Or use the age label of another sensor</label>
+                        <select id="sourceTimeSensor" class="form-input"></select>
+                        <small style="color: var(--text-secondary); font-size: 12px;">For a label that is on another part of the app. The other sensor must have an age label and be read earlier in the same flow. Only link sensors of the same car and the same data.</small>
+                    </div>
 
                     <!-- Preview -->
                     <div class="preview-box-large">
@@ -572,6 +578,38 @@ class SensorCreator {
     }
 
     /**
+     * Fill the list of sensors with an age label (#26)
+     * @param {Object|null} sensor - The sensor being edited, null for a new one
+     * @private
+     */
+    async _loadSourceTimeSensors(sensor) {
+        const select = document.getElementById('sourceTimeSensor');
+        const linked = sensor?.source_time_sensor || '';
+        const load = this._sourceTimeLoad = {};  // The dialog may be reused meanwhile
+        // Keep the saved link even if the list cannot be loaded
+        select.replaceChildren(new Option('None', ''));
+        if (linked) select.add(new Option(linked, linked));
+        select.value = linked;
+
+        const deviceId = sensor
+            ? (sensor.stable_device_id || sensor.device_id)
+            : (this.currentDeviceStableId || this.currentDeviceId);
+        try {
+            const response = await this.apiClient.get(`/sensors/${encodeURIComponent(deviceId)}`);
+            if (load !== this._sourceTimeLoad) return;
+            for (const other of response?.sensors || []) {
+                if (!other.track_freshness || !other.source_time_pattern) continue;
+                if (other.sensor_id === sensor?.sensor_id) continue;
+                const known = [...select.options].find(o => o.value === other.sensor_id);
+                if (known) known.text = other.friendly_name;
+                else select.add(new Option(other.friendly_name, other.sensor_id));
+            }
+        } catch (error) {
+            logger.warn(' Could not load sensors with an age label:', error);
+        }
+    }
+
+    /**
      * Populate form with sensor data (edit mode)
      * @private
      */
@@ -590,6 +628,7 @@ class SensorCreator {
         document.getElementById('updateInterval').value = sensor.update_interval_seconds;
         document.getElementById('trackFreshness').checked = sensor.track_freshness || false;
         document.getElementById('sourceTimePattern').value = sensor.source_time_pattern || '';
+        this._loadSourceTimeSensors(sensor);
         document.getElementById('extractNumeric').checked = sensor.extraction_rule.extract_numeric || false;
         document.getElementById('removeUnit').checked = sensor.extraction_rule.remove_unit || false;
         document.getElementById('fallbackValue').value = sensor.extraction_rule.fallback_value || '';
@@ -1021,6 +1060,12 @@ class SensorCreator {
             }
         }
 
+        if (document.getElementById('sourceTimePattern').value.trim()
+            && document.getElementById('sourceTimeSensor').value) {
+            alert('Please use either an age label or the age label of another sensor, not both.');
+            return;
+        }
+
         const friendlyName = document.getElementById('sensorName').value.trim();
 
         // Check for duplicate name before submitting (only for new sensors)
@@ -1075,6 +1120,7 @@ class SensorCreator {
             update_interval_seconds: parseInt(document.getElementById('updateInterval').value),
             track_freshness: document.getElementById('trackFreshness').checked,
             source_time_pattern: document.getElementById('sourceTimePattern').value.trim() || null,
+            source_time_sensor: document.getElementById('sourceTimeSensor').value || null,
             enabled: this.editMode ? this.editingSensor.enabled : true
         };
 

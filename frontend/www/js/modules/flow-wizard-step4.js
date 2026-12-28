@@ -11,9 +11,10 @@
  * v0.0.17: Pass start-from-current-screen setting to test flow payload
  */
 
-import { showToast } from './toast.js?v=0.4.14-beta.2';
-import FlowStepManager from './flow-step-manager.js?v=0.4.14-beta.2';
-import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.14-beta.2';
+import { showToast } from './toast.js?v=0.4.15-beta.1';
+import FlowStepManager from './flow-step-manager.js?v=0.4.15-beta.1';
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.1';
+import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.15-beta.1';
 
 function getApiBase() {
     return window.API_BASE || '/api';
@@ -188,6 +189,7 @@ export async function loadStep(wizard) {
                     <div class="step-review-type">${FlowStepManager.formatStepType(step.step_type)}${issueIcon}</div>
                     <div class="step-review-description">${step.description || FlowStepManager.generateStepDescription(step)}</div>
                     ${FlowStepManager.renderStepDetails(step)}
+                    ${strictTapHintHtml(step)}
                 </div>
                 <div class="step-review-actions">
                     <div class="move-buttons">
@@ -253,6 +255,7 @@ export async function loadStep(wizard) {
         <div class="steps-review-grouped">
             ${groupsHtml}
         </div>
+        ${strictTapNoteHtml(wizard.flowSteps)}
 
         <div id="testResults" class="test-results" style="display: none;">
             <h3>Test Results</h3>
@@ -268,6 +271,8 @@ export async function loadStep(wizard) {
  * Wire up all event handlers for Step 4
  */
 function wireUpStep4Handlers(wizard, container, navIssues) {
+    bindStrictTapHints(container, 'data-original-index', index => wizard.flowSteps[index]);
+
     // Group toggle (expand/collapse)
     container.querySelectorAll('.screen-group-header').forEach(header => {
         header.addEventListener('click', () => {

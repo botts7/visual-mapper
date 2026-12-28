@@ -7,7 +7,7 @@ from typing import Optional, List, Dict, Any, Literal, Tuple
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import datetime
 
-from utils import element_matcher
+from utils import element_matcher, reading_check
 
 
 class FlowStepType(str):
@@ -20,6 +20,7 @@ class FlowStepType(str):
     TEXT = "text"
     KEYEVENT = "keyevent"
     EXECUTE_ACTION = "execute_action"
+    COMPARE_SENSORS = "compare_sensors"  # Hold readings back unless others agree
     CAPTURE_SENSORS = "capture_sensors"
     VALIDATE_SCREEN = "validate_screen"
     GO_HOME = "go_home"
@@ -130,6 +131,23 @@ class FlowStep(BaseModel):
         1, description="Amount to increment variable by"
     )
 
+    # Comparing readings (#27, see utils/reading_check.py)
+    compare_sensor_ids: Optional[List[str]] = Field(
+        None, description="Sensors that must show the same number in this run"
+    )
+    dependent_sensor_ids: Optional[List[str]] = Field(
+        None, description="Sensors to publish only if the compared ones agree"
+    )
+    compare_tolerance: float = Field(
+        0,
+        ge=0,
+        allow_inf_nan=False,
+        description="Allowed difference, for percentages in percentage points",
+    )
+    reread_steps: Optional[List["FlowStep"]] = Field(
+        None, description="Steps that read the compared sensors once more"
+    )
+
     # Retry logic
     retry_on_failure: bool = Field(False, description="Retry this step if it fails")
     max_retries: int = Field(3, ge=1, le=10, description="Max retry attempts")
@@ -179,6 +197,12 @@ class FlowStep(BaseModel):
     expected_screen_id: Optional[str] = Field(
         None, description="Screen ID this step should start on (from navigation graph)"
     )
+    target_screen_id: Optional[str] = Field(
+        None,
+        description="Screen a strict tap or go_back must open (from navigation "
+        "graph). The step then also needs to start on expected_screen_id, and the "
+        "flow stops if either is wrong",
+    )
     navigation_required: bool = Field(
         False, description="If true, navigate to expected_screen_id before executing"
     )
@@ -203,6 +227,15 @@ class FlowStep(BaseModel):
         """Refuse a bad pattern or strict tap when saving, not in the car (#27)."""
         if self.strict:
             element_matcher.check_strict(self.element)
+        if self.step_type == reading_check.STEP_TYPE:
+            reading_check.check_step(self)
+        if self.target_screen_id:
+            if not (self.expected_screen_id and self.screen_package):
+                raise ValueError(
+                    "target_screen_id needs expected_screen_id and screen_package"
+                )
+            if not (self.step_type == "go_back" or self.strict):
+                raise ValueError("target_screen_id needs a strict tap or go_back")
         for spec in (
             self.element,
             self.validation_element,
@@ -213,6 +246,17 @@ class FlowStep(BaseModel):
                 element_matcher.get(spec, "content_desc_pattern")
             )
         return self
+
+
+# Fields of a flow that change when it runs, not when someone edits it
+RUN_STATE_FIELDS = (
+    "last_executed",
+    "last_success",
+    "last_error",
+    "execution_count",
+    "success_count",
+    "failure_count",
+)
 
 
 class SensorCollectionFlow(BaseModel):
@@ -308,6 +352,11 @@ class SensorCollectionFlow(BaseModel):
     success_count: int = 0
     failure_count: int = 0
 
+    @model_validator(mode="after")
+    def _check_comparisons(self):
+        reading_check.check_flow(self.steps)
+        return self
+
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
@@ -396,6 +445,14 @@ class FlowExecutionResult(BaseModel):
     )  # Screens learned during Learn Mode execution
     execution_time_ms: int
     timestamp: datetime = Field(default_factory=datetime.now)
+    # Internal (#26): age labels read in this run
+    age_labels: Optional[Any] = Field(None, exclude=True)
+    # Internal (#27): readings held back until others agree
+    reading_check: Optional[Any] = Field(None, exclude=True)
+    # Internal (#27): inside reread_steps, where the app must not be restarted
+    reading_again: bool = Field(False, exclude=True)
+    # Internal (#27): the phone may be on any screen, so run no more steps
+    stop_flow: bool = Field(False, exclude=True)
     # Internal: the last launch_app did not reach its screen, so stop the flow
     launch_failed: bool = Field(False, exclude=True)
 

@@ -6,7 +6,7 @@ Rules:
   and names the entries that could not be loaded.
 - Imported sensors belong to the target device. A sensor keeps its ID, so flows
   still find it after a restore, unless the ID is in use anywhere. Then it gets
-  a new one.
+  a new one, and links between imported sensors follow it.
 - Every sensor is handled on its own: a bad one is reported, not fatal.
 - If the device's sensor file cannot be read, nothing is exported or imported
   (EntryFileError).
@@ -108,6 +108,7 @@ class SensorImporter:
         self._replaceable = list(existing)
         self._names = {_name_key(s) for s in existing}
         self._result = ImportResult()
+        self._ids: Dict[str, str] = {}  # ID in the import: ID on this device
 
         for raw in raw_sensors:
             try:
@@ -116,10 +117,35 @@ class SensorImporter:
                 self._result.add_error(_label(raw), describe_validation_error(e))
             except Exception as e:
                 self._result.add_error(_label(raw), str(e))
+        self._update_links()
         return self._result
+
+    def _update_links(self) -> None:
+        """Links to an age label (#26) must point to the imported sensor."""
+        for sensor in self._result.saved:
+            link = sensor.source_time_sensor
+            target = self._ids.get(link, link)
+            if target == link:
+                continue
+            try:
+                sensor.source_time_sensor = target
+                self.sensor_manager.update_sensor(sensor)
+            except Exception as e:
+                self._result.add_error(sensor.friendly_name, str(e))
 
     def _import_one(self, raw: Any) -> None:
         sensor = self._parse(raw)
+        old_id = sensor.sensor_id
+        # Links in the import may mean a sensor that is already here and stays
+        same_name = [s for s in self._replaceable if _name_key(s) == _name_key(sensor)]
+        if old_id and len(same_name) == 1:
+            self._ids[old_id] = same_name[0].sensor_id
+        saved_before = len(self._result.saved)
+        self._save(sensor)
+        if old_id and len(self._result.saved) > saved_before:
+            self._ids[old_id] = sensor.sensor_id
+
+    def _save(self, sensor: SensorDefinition) -> None:
         if _name_key(sensor) not in self._names:
             self._create(sensor)
             return

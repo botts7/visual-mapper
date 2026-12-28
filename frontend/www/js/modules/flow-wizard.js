@@ -18,28 +18,28 @@
  * v0.0.22: Updated Step4 import for navigation issue detection
  */
 
-import { showToast } from './toast.js?v=0.4.14-beta.2';
-import FlowRecorder from './flow-recorder.js?v=0.4.14-beta.2';
-import FlowCanvasRenderer from './flow-canvas-renderer.js?v=0.4.14-beta.2';
-import FlowInteractions from './flow-interactions.js?v=0.4.14-beta.2';
-import FlowStepManager from './flow-step-manager.js?v=0.4.14-beta.2';
-import LiveStream from './live-stream.js?v=0.4.14-beta.2';
-import ElementTree from './element-tree.js?v=0.4.14-beta.2';
-import APIClient from './api-client.js?v=0.4.14-beta.2';
-import SensorCreator from './sensor-creator.js?v=0.4.14-beta.2';
+import { showToast } from './toast.js?v=0.4.15-beta.1';
+import FlowRecorder from './flow-recorder.js?v=0.4.15-beta.1';
+import FlowCanvasRenderer from './flow-canvas-renderer.js?v=0.4.15-beta.1';
+import FlowInteractions from './flow-interactions.js?v=0.4.15-beta.1';
+import FlowStepManager from './flow-step-manager.js?v=0.4.15-beta.1';
+import LiveStream from './live-stream.js?v=0.4.15-beta.1';
+import ElementTree from './element-tree.js?v=0.4.15-beta.1';
+import APIClient from './api-client.js?v=0.4.15-beta.1';
+import SensorCreator from './sensor-creator.js?v=0.4.15-beta.1';
 
 // Step modules
-import * as Step1 from './flow-wizard-step1.js?v=0.4.14-beta.2';
-import * as Step2 from './flow-wizard-step2.js?v=0.4.14-beta.2';
-import * as Step3 from './flow-wizard-step3.js?v=0.4.14-beta.2';
-import * as Step4 from './flow-wizard-step4.js?v=0.4.14-beta.2';
-import * as Step5 from './flow-wizard-step5.js?v=0.4.14-beta.2';
+import * as Step1 from './flow-wizard-step1.js?v=0.4.15-beta.1';
+import * as Step2 from './flow-wizard-step2.js?v=0.4.15-beta.1';
+import * as Step3 from './flow-wizard-step3.js?v=0.4.15-beta.1';
+import * as Step4 from './flow-wizard-step4.js?v=0.4.15-beta.1';
+import * as Step5 from './flow-wizard-step5.js?v=0.4.15-beta.1';
 
 // Dialog module
-import * as Dialogs from './flow-wizard-dialogs.js?v=0.4.14-beta.2';
+import * as Dialogs from './flow-wizard-dialogs.js?v=0.4.15-beta.1';
 
 // Element actions module
-import * as ElementActions from './flow-wizard-element-actions.js?v=0.4.14-beta.2';
+import * as ElementActions from './flow-wizard-element-actions.js?v=0.4.15-beta.1';
 
 // Helper to get API base (from global set by init.js)
 function getApiBase() {
@@ -164,7 +164,7 @@ class FlowWizard {
             this.recorder.stop?.();
         }
 
-        const FlowRecorder = (await import('./flow-recorder.js?v=0.4.14-beta.2')).default;
+        const FlowRecorder = (await import('./flow-recorder.js?v=0.4.15-beta.1')).default;
         this.recorder = new FlowRecorder(deviceId, this.selectedApp, this.recordMode);
 
         // Load existing steps (convert from action format to flow format)
@@ -408,6 +408,7 @@ class FlowWizard {
                     flowStep.y = step.y;
                     if (step.element_id) flowStep.element_resource_id = step.element_id;
                     if (step.element) flowStep.element = step.element;
+                    if (step.strict !== undefined) flowStep.strict = step.strict;
                     break;
                 case 'swipe':
                     flowStep.start_x = step.x1 || step.start_x;

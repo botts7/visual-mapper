@@ -113,6 +113,7 @@ function getFallbackSchema() {
             go_home: { required: [], optional: ["description"] },
             go_back: { required: [], optional: ["description"] },
             capture_sensors: { required: ["sensor_ids"], optional: ["description"] },
+            compare_sensors: { required: ["compare_sensor_ids", "dependent_sensor_ids"], optional: ["compare_tolerance", "reread_steps", "description"] },
             execute_action: { required: ["action_id"], optional: ["description"] },
             validate_screen: { required: [], optional: ["validation_element", "validation_elements", "description"] }
         },
@@ -121,7 +122,7 @@ function getFallbackSchema() {
             gestures: ["tap", "swipe"],
             timing: ["wait"],
             input: ["text"],
-            sensors: ["capture_sensors", "execute_action"],
+            sensors: ["capture_sensors", "compare_sensors", "execute_action"],
             validation: ["validate_screen"]
         }
     };

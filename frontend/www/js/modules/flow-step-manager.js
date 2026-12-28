@@ -7,6 +7,8 @@
  * v0.0.6: Add move up/down buttons for reordering steps
  */
 
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.1';
+
 export class FlowStepManager {
     constructor(stepsListElement) {
         this.stepsList = stepsListElement;
@@ -193,6 +195,7 @@ export class FlowStepManager {
                     <div class="step-content">
                         <div class="step-description">${this.escapeHtml(step.description || FlowStepManager.generateStepDescription(step))}</div>
                         ${warningHtml}
+                        ${strictTapHintHtml(step)}
                     </div>
                     <div class="step-actions">
                         ${editBtn}
@@ -213,7 +216,10 @@ export class FlowStepManager {
             }
         });
 
+        this.stepsList?.insertAdjacentHTML('beforeend', strictTapNoteHtml(steps));
+
         // Bind click handlers after rendering
+        bindStrictTapHints(this.stepsList, 'data-step-index', index => steps[index]);
         this.updateMoveButtons();
         this.bindFixButtons();
         this.bindEditButtons();
@@ -378,6 +384,7 @@ export class FlowStepManager {
             'go_home': '🏠 Home',
             'execute_action': '⚡ Action',
             'capture_sensors': '📊 Capture Sensor',
+            'compare_sensors': '⚖️ Compare Readings',
             'stitch_capture': '📸 Stitch Capture'
         };
         return types[stepType] || stepType;
@@ -412,6 +419,8 @@ export class FlowStepManager {
                 const sensorType = step.sensor_type || 'unknown';
                 const sensorName = step.sensor_name || 'unnamed';
                 return `Capture ${sensorType} sensor: "${sensorName}"`;
+            case 'compare_sensors':
+                return `Publish ${(step.dependent_sensor_ids || []).join(', ')} only if ${(step.compare_sensor_ids || []).join(' and ')} agree`;
             default:
                 return step.step_type;
         }

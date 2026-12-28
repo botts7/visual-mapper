@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="version" content="0.4.14-beta.2" data-build="dynamic">
+    <meta name="version" content="0.4.15-beta.1" data-build="dynamic">
     <title>Learn Navigation - Visual Mapper</title>
     <link rel="icon" type="image/png" sizes="32x32" href="favicon.png">
 
@@ -11,7 +11,7 @@
     <script>
         const cacheKey = sessionStorage.getItem('vmCacheKey') || Date.now();
         sessionStorage.setItem('vmCacheKey', cacheKey);
-        document.write('<link rel="stylesheet" href="css/styles.css?v=0.4.14-beta.2">');
+        document.write('<link rel="stylesheet" href="css/styles.css?v=0.4.15-beta.1">');
     </script>
     <noscript>
         <link rel="stylesheet" href="css/styles.css">
@@ -475,7 +475,7 @@
 <body>
     <!-- Navbar injected by js/components/navbar.js -->
     <nav></nav>
-    <script type="module" src="js/init.js?v=0.4.14-beta.2"></script>
+    <script type="module" src="js/init.js?v=0.4.15-beta.1"></script>
 
     <div class="container">
         <div class="card">
@@ -598,6 +598,8 @@
                 this.lastScreenState = null;
                 this.dragStart = null;
                 this.isDragging = false;
+                this.isSending = false; // One tap, swipe or key at a time
+                this.capturedActivities = new Set(); // Read in this session
             }
 
             async init() {
@@ -692,7 +694,7 @@
              * Handle gesture start (mousedown/touchstart) - same pattern as flow-wizard
              */
             onGestureStart(e) {
-                if (!this.isLearning || !this.deviceId) return;
+                if (!this.isLearning || !this.deviceId || this.isSending) return;
                 e.preventDefault();
 
                 const img = document.getElementById('deviceScreen');
@@ -725,7 +727,7 @@
              * Handle gesture end (mouseup/touchend) - same pattern as flow-wizard
              */
             async onGestureEnd(e) {
-                if (!this.isDragging || !this.dragStart) return;
+                if (!this.isDragging || !this.dragStart || this.isSending) return;
                 e.preventDefault();
 
                 const img = document.getElementById('deviceScreen');
@@ -754,27 +756,17 @@
                 this.isDragging = false;
                 console.log(`[NavigationLearner] Gesture end: distance=${distance.toFixed(1)}px`);
 
-                // Record before state
-                const beforeActivity = this.currentActivity;
-                const beforePackage = this.currentPackage;
-
                 if (distance < MIN_SWIPE_DISTANCE) {
                     // It's a tap
                     console.log(`[NavigationLearner] TAP at (${this.dragStart.deviceX}, ${this.dragStart.deviceY})`);
                     this.showTapIndicator(this.dragStart.displayX, this.dragStart.displayY, rect);
 
                     try {
-                        await this.deviceControl.tap(this.dragStart.deviceX, this.dragStart.deviceY);
-                        await new Promise(r => setTimeout(r, 1500));
-                        await this.refreshScreen();
-
-                        if (beforeActivity && this.currentActivity !== beforeActivity) {
-                            await this.recordTransition(beforePackage, beforeActivity, this.currentPackage, this.currentActivity, {
-                                action_type: 'tap',
-                                x: this.dragStart.deviceX,
-                                y: this.dragStart.deviceY
-                            });
-                        }
+                        const { deviceX, deviceY } = this.dragStart;
+                        await this.sendAndLearn(
+                            () => this.deviceControl.tap(deviceX, deviceY),
+                            { action_type: 'tap', x: deviceX, y: deviceY }
+                        );
                     } catch (error) {
                         console.error('[NavigationLearner] Tap failed:', error);
                     }
@@ -785,26 +777,84 @@
                     this.showSwipeIndicator(this.dragStart.displayX, this.dragStart.displayY, clientX - rect.left, clientY - rect.top);
 
                     try {
-                        await this.deviceControl.swipe(this.dragStart.deviceX, this.dragStart.deviceY, endDeviceX, endDeviceY, 300);
-                        await new Promise(r => setTimeout(r, 1500));
-                        await this.refreshScreen();
-
-                        if (beforeActivity && this.currentActivity !== beforeActivity) {
-                            await this.recordTransition(beforePackage, beforeActivity, this.currentPackage, this.currentActivity, {
+                        const { deviceX, deviceY } = this.dragStart;
+                        await this.sendAndLearn(
+                            () => this.deviceControl.swipe(deviceX, deviceY, endDeviceX, endDeviceY, 300),
+                            {
                                 action_type: 'swipe',
-                                start_x: this.dragStart.deviceX,
-                                start_y: this.dragStart.deviceY,
+                                start_x: deviceX,
+                                start_y: deviceY,
                                 end_x: endDeviceX,
                                 end_y: endDeviceY,
                                 swipe_direction: direction
-                            });
-                        }
+                            }
+                        );
                     } catch (error) {
                         console.error('[NavigationLearner] Swipe failed:', error);
                     }
                 }
 
                 this.dragStart = null;
+            }
+
+            /**
+             * Read the current screen: package, activity and elements.
+             * The backend needs the elements to tell screens apart and to know
+             * what a tap pressed. Returns null if they can't be read.
+             */
+            async readScreen() {
+                try {
+                    const id = encodeURIComponent(this.deviceId);
+                    const { activity } = await this.apiClient.get(`/adb/activity/${id}`);
+                    const { elements } = await this.apiClient.get(`/adb/elements/${id}`);
+                    const { activity: still } = await this.apiClient.get(`/adb/activity/${id}`);
+                    // If the screen changed in between, the elements may be the other one's
+                    if (!elements?.length || !activity || activity !== still) return null;
+                    const parts = activity.split('/');
+                    return { package: parts[0], activity: parts[1] || activity, elements };
+                } catch (error) {
+                    console.warn('[NavigationLearner] Could not read the screen:', error);
+                    return null;
+                }
+            }
+
+            /**
+             * Send a tap, swipe or key and learn it if it opened another screen.
+             */
+            async sendAndLearn(send, action, waitMs = 1500) {
+                if (this.isSending) return;
+                this.isSending = true;
+                try {
+                    let before = null;
+                    if (this.isLearning) {
+                        this.updateStatus('learning', 'Reading screen...');
+                        before = await this.readScreen();
+                    }
+                    await send();
+                    await new Promise(r => setTimeout(r, waitMs));
+                    await this.refreshScreen();
+
+                    if (!this.isLearning) return;
+                    const after = await this.readScreen();
+                    if (!this.isLearning) return; // Stopped meanwhile, flows may run again
+                    if (!before || !after) {
+                        this.updateStatus('learning', 'Could not read the screen, step not learned');
+                        return;
+                    }
+                    this.updateStatus('learning', 'Learning...');
+                    // Another app is not part of this app's navigation
+                    if (after.package === before.package && after.activity !== before.activity) {
+                        const usable = await this.recordTransition(before, after, action);
+                        if (usable === false) {
+                            this.updateStatus('learning', 'Learned, but flows can\'t repeat this step safely');
+                        }
+                    }
+                } catch (error) {
+                    if (this.isLearning) this.updateStatus('learning', 'Could not send that to the device');
+                    throw error;
+                } finally {
+                    this.isSending = false;
+                }
             }
 
             getSwipeDirection(dx, dy) {
@@ -871,6 +921,13 @@
                     return;
                 }
 
+                // Load what is known about this app first, so its home screen is kept
+                this.screens = [];
+                this.transitions = [];
+                this.capturedActivities.clear();
+                await this.refreshScreen();
+                await this.loadExistingNavigation();
+
                 this.isLearning = true;
                 document.getElementById('startLearningBtn').style.display = 'none';
                 document.getElementById('stopLearningBtn').style.display = 'inline-block';
@@ -881,11 +938,6 @@
                 // Start refreshing screen
                 await this.refreshScreen();
                 this.refreshInterval = setInterval(() => this.refreshScreen(), 2000);
-
-                // Load existing navigation for current package
-                if (this.currentPackage) {
-                    await this.loadExistingNavigation();
-                }
             }
 
             async stopLearning() {
@@ -987,22 +1039,30 @@
                 }
 
                 // Check if we already know this screen (by activity name - backend handles deduplication)
-                const existingScreen = this.screens.find(s => s.activity === activity);
+                // Screens learned without landmarks are read again, once
+                const existingScreen = this.screens.find(s => s.activity === activity && s.ui_landmarks?.length);
 
-                if (!existingScreen) {
+                if (!existingScreen && !this.capturedActivities.has(activity)) {
                     // Add new screen - backend will deduplicate by screen_id
                     try {
                         // Detect splash screens - don't auto-set as home
                         const splashPatterns = ['splash', 'launch', 'loading', 'startup', 'intro', 'welcome'];
                         const isSplashScreen = splashPatterns.some(p => activity.toLowerCase().includes(p));
 
+                        const current = await this.readScreen();
+                        if (!current || current.package !== packageName || current.activity !== activity) return;
+
+                        const known = this.screens.find(s => s.activity === activity);
                         const data = await this.apiClient.post(`/navigation/${encodeURIComponent(packageName)}/screens`, {
                             activity: activity,
                             display_name: activity.split('.').pop(),
-                            is_home_screen: this.screens.length === 0 && !isSplashScreen
+                            ui_elements: current.elements,
+                            is_home_screen: known ? !!known.is_home_screen : this.mayNeedHome && this.screens.length === 0 && !isSplashScreen
                         });
 
                         if (data.screen) {
+                            this.capturedActivities.add(activity);
+                            this.screens = this.screens.filter(s => s !== known && s.screen_id !== data.screen.screen_id);
                             this.screens.push(data.screen);
                             this.updateScreenList();
                             this.updateStats();
@@ -1021,30 +1081,18 @@
 
                 console.log(`[NavigationLearner] Sending ${keyName} key`);
 
-                // Record before state
-                const beforeActivity = this.currentActivity;
-                const beforePackage = this.currentPackage;
-
                 try {
-                    await this.apiClient.post('/adb/keyevent', {
-                        device_id: this.deviceId,
-                        keycode: keycode
-                    });
-
-                    // Wait for UI to update
-                    await new Promise(r => setTimeout(r, 1000));
-
-                    // Refresh and check for transition
-                    await this.refreshScreen();
-
-                    // If screen changed and we're learning, record transition
-                    if (this.isLearning && beforeActivity && this.currentActivity !== beforeActivity) {
-                        const actionType = keycode === 'KEYCODE_BACK' ? 'go_back' : 'go_home';
-                        await this.recordTransition(beforePackage, beforeActivity, this.currentPackage, this.currentActivity, {
-                            action_type: actionType,
+                    await this.sendAndLearn(
+                        () => this.apiClient.post('/adb/keyevent', {
+                            device_id: this.deviceId,
                             keycode: keycode
-                        });
-                    }
+                        }),
+                        {
+                            action_type: keycode === 'KEYCODE_BACK' ? 'go_back' : 'go_home',
+                            keycode: keycode
+                        },
+                        1000
+                    );
                 } catch (error) {
                     console.error(`[NavigationLearner] Failed to send ${keyName}:`, error);
                 }
@@ -1080,7 +1128,7 @@
                 setTimeout(() => indicator.remove(), 500);
             }
 
-            async recordTransition(fromPackage, fromActivity, toPackage, toActivity, action) {
+            async recordTransition(before, after, action) {
                 try {
                     // Build action object based on action type
                     const actionObj = {
@@ -1103,16 +1151,16 @@
 
                     // Build full payload with action nested
                     const payload = {
-                        before_package: fromPackage,
-                        before_activity: fromActivity,
-                        after_package: toPackage,
-                        after_activity: toActivity,
+                        before_package: before.package,
+                        before_activity: before.activity,
+                        after_package: after.package,
+                        after_activity: after.activity,
                         action: actionObj,
-                        before_ui_elements: [],
-                        after_ui_elements: []
+                        before_ui_elements: before.elements,
+                        after_ui_elements: after.elements
                     };
 
-                    await this.apiClient.post(`/navigation/${encodeURIComponent(fromPackage)}/learn-transition`, payload);
+                    const learned = await this.apiClient.post(`/navigation/${encodeURIComponent(before.package)}/learn-transition`, payload);
 
                     // Add to local list with action type indicator
                     const actionIcon = {
@@ -1123,24 +1171,32 @@
                     }[action.action_type] || '?';
 
                     this.transitions.push({
-                        from: fromActivity.split('.').pop(),
-                        to: toActivity.split('.').pop(),
+                        from: before.activity.split('.').pop(),
+                        to: after.activity.split('.').pop(),
                         action: actionIcon
                     });
                     this.updateTransitionList();
                     this.updateStats();
 
-                    console.log(`[NavigationLearner] Recorded ${action.action_type} transition: ${fromActivity} -> ${toActivity}`);
+                    console.log(`[NavigationLearner] Recorded ${action.action_type} transition: ${before.activity} -> ${after.activity}`);
+                    return learned.replayable;
                 } catch (error) {
                     console.error('[NavigationLearner] Failed to record transition:', error);
                 }
             }
 
             async loadExistingNavigation() {
-                if (!this.currentPackage) return;
+                const packageName = this.targetPackage || this.currentPackage;
+                this.mayNeedHome = false;
+                if (!packageName) return;
 
                 try {
-                    const data = await this.apiClient.get(`/navigation/${encodeURIComponent(this.currentPackage)}`);
+                    const { packages } = await this.apiClient.get('/navigation/');
+                    if (!packages.includes(packageName)) {
+                        this.mayNeedHome = true;
+                        return;
+                    }
+                    const data = await this.apiClient.get(`/navigation/${encodeURIComponent(packageName)}`);
                     if (data.graph) {
                         this.screens = Object.values(data.graph.screens || {});
                         this.transitions = (data.graph.transitions || []).map(t => ({
@@ -1160,11 +1216,16 @@
                 if (!this.currentPackage || !this.currentActivity) return;
 
                 try {
-                    await this.apiClient.post(`/navigation/${encodeURIComponent(this.currentPackage)}/set-home-screen?activity=${encodeURIComponent(this.currentActivity)}`, {});
+                    const home = await this.readScreen();
+                    if (!home) {
+                        alert('Could not read the screen. Please try again.');
+                        return;
+                    }
+                    await this.apiClient.post(`/navigation/${encodeURIComponent(home.package)}/set-home-screen?activity=${encodeURIComponent(home.activity)}`, home.elements);
 
                     // Update local state
                     this.screens.forEach(s => s.is_home_screen = false);
-                    const current = this.screens.find(s => s.activity === this.currentActivity);
+                    const current = this.screens.find(s => s.activity === home.activity);
                     if (current) current.is_home_screen = true;
 
                     this.updateScreenList();

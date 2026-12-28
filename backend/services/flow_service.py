@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from core.flows import SensorCollectionFlow, FlowStep, FlowExecutionResult
 from services.device_identity import get_device_identity_resolver
+from utils.reading_check import contains_comparison
 from utils.strict_tap import contains_strict_tap
 
 logger = logging.getLogger(__name__)
@@ -190,6 +191,35 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "type": "array",
                 "items": "string",
                 "description": "List of sensor IDs to capture",
+            },
+            "description": {"type": "string", "description": "Step description"},
+        },
+    },
+    "compare_sensors": {
+        "name": "Compare Readings",
+        "description": "Publish some sensors only if others show the same number",
+        "required": ["compare_sensor_ids", "dependent_sensor_ids"],
+        "optional": ["compare_tolerance", "reread_steps", "description"],
+        "fields": {
+            "compare_sensor_ids": {
+                "type": "array",
+                "items": "string",
+                "description": "Sensors that must agree in this run",
+            },
+            "dependent_sensor_ids": {
+                "type": "array",
+                "items": "string",
+                "description": "Sensors to hold back until they do",
+            },
+            "compare_tolerance": {
+                "type": "number",
+                "description": "Allowed difference, for percentages in percentage points",
+                "default": 0,
+            },
+            "reread_steps": {
+                "type": "array",
+                "items": "step",
+                "description": "Steps that read the compared sensors once more",
             },
             "description": {"type": "string", "description": "Step description"},
         },
@@ -738,14 +768,14 @@ class FlowService:
         Resolve the actual execution method based on request and flow settings.
 
         Priority:
-        1. "server" if the flow has a strict tap: the companion app may not
-           know them (#27) and tap anyway
+        1. "server" if the flow has a strict tap or a comparison: the companion
+           app may not know them (#27), and tap or publish anyway
         2. Explicit request (if not "auto")
         3. Flow's execution_method (if not "auto")
         4. Flow's preferred_executor
         5. Default to "server"
         """
-        if contains_strict_tap(flow.steps):
+        if contains_strict_tap(flow.steps) or contains_comparison(flow.steps):
             return "server"
 
         # If explicit method requested (not auto), use it
@@ -942,20 +972,23 @@ class FlowService:
                                 detail=f"Step {step_num} ({step_type}).{nested_steps_field}: {e.detail}",
                             )
 
-            if step_type == "loop":
-                loop_steps = step.get("loop_steps")
-                if loop_steps:
+            nested_field = {"loop": "loop_steps", "compare_sensors": "reread_steps"}.get(
+                step_type
+            )
+            if nested_field:
+                nested_steps = step.get(nested_field)
+                if nested_steps:
                     nested_flow_data = {
                         "flow_id": "nested",
                         "device_id": "nested",
-                        "steps": loop_steps,
+                        "steps": nested_steps,
                     }
                     try:
                         self._validate_flow_data(nested_flow_data)
                     except HTTPException as e:
                         raise HTTPException(
                             status_code=400,
-                            detail=f"Step {step_num} ({step_type}).loop_steps: {e.detail}",
+                            detail=f"Step {step_num} ({step_type}).{nested_field}: {e.detail}",
                         )
 
         logger.debug(f"Flow validation passed: {len(flow_data.get('steps', []))} steps")
@@ -975,7 +1008,7 @@ class FlowService:
                 "gestures": ["tap", "swipe"],
                 "timing": ["wait"],
                 "input": ["text", "keyevent"],
-                "sensors": ["capture_sensors", "execute_action"],
+                "sensors": ["capture_sensors", "compare_sensors", "execute_action"],
                 "validation": ["validate_screen"],
                 "flow_control": ["conditional", "loop", "break_loop", "continue_loop"],
                 "variables": ["set_variable", "increment"],

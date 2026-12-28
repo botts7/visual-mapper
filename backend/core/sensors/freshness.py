@@ -8,7 +8,8 @@ Opt-in per sensor (SensorDefinition.track_freshness). Keeps three times apart:
   an unchanged value still moves it forward.
 - source_time:  when the source itself says the value was measured. None means
   unknown; it is never derived from the read time alone. It comes from an age
-  label in the app (source_time_pattern, see source_time.py) or from a reader
+  label in the app (source_time_pattern, see source_time.py), from the label of
+  another sensor (source_time_sensor, see age_labels.py) or from a reader
   that passes it to record_success(). source_text is the label as shown.
 
 On a failed read the last good value and its timestamps stay as they are; only
@@ -169,7 +170,20 @@ def freshness_attributes(sensor) -> Dict[str, Any]:
 # Freshness fields the editor may leave out; a plain replace would drop them.
 # current_value / last_updated are deliberately not carried over: an edit
 # (e.g. a new extraction rule) still forces a fresh capture, as before.
-STATE_FIELDS = ("freshness", "track_freshness", "source_time_pattern")
+STATE_FIELDS = (
+    "freshness",
+    "track_freshness",
+    "source_time_pattern",
+    "source_time_sensor",
+)
+
+
+def _label_source(sensor) -> tuple:
+    """Where the age label comes from. Only one of the two is set."""
+    return (
+        getattr(sensor, "source_time_pattern", None),
+        getattr(sensor, "source_time_sensor", None),
+    )
 
 
 def carry_over_state(incoming, existing) -> None:
@@ -178,13 +192,16 @@ def carry_over_state(incoming, existing) -> None:
     if existing is None:
         return
     sent = getattr(incoming, "model_fields_set", set())
+    has_new_source = any(_label_source(incoming))
     for field in STATE_FIELDS:
+        if field.startswith("source_time_") and has_new_source:
+            continue  # It replaces the stored one of either kind
         if field not in sent:
             setattr(incoming, field, getattr(existing, field, None))
 
     # Another label (or none): the old one no longer says when this was measured
-    before = getattr(existing, "source_time_pattern", None)
-    if before and before != getattr(incoming, "source_time_pattern", None):
+    before = _label_source(existing)
+    if any(before) and before != _label_source(incoming):
         if getattr(incoming, "freshness", None):
             incoming.freshness = incoming.freshness.model_copy(
                 update={"source_time": None, "source_text": None}
