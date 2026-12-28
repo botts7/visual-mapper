@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from core.flows import SensorCollectionFlow, FlowStep, FlowExecutionResult
 from services.device_identity import get_device_identity_resolver
+from utils.strict_tap import contains_strict_tap
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +78,26 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # =========================================================================
     "tap": {
         "name": "Tap",
-        "description": "Tap at specific coordinates",
-        "required": ["x", "y"],
-        "optional": ["duration", "description", "screen_activity", "screen_package"],
+        "description": "Tap at specific coordinates, or on one matched element (strict)",
+        "required": ["x", "y"],  # Not for a strict tap, see _validate_flow_data
+        "optional": [
+            "element",
+            "strict",
+            "duration",
+            "description",
+            "screen_activity",
+            "screen_package",
+        ],
         "fields": {
+            "element": {
+                "type": "object",
+                "description": "Element to tap (content_desc, content_desc_pattern, text, resource_id, class)",
+            },
+            "strict": {
+                "type": "boolean",
+                "description": "Tap only if exactly one element matches, never by coordinates",
+                "default": False,
+            },
             "x": {"type": "integer", "description": "X coordinate"},
             "y": {"type": "integer", "description": "Y coordinate"},
             "duration": {
@@ -221,7 +238,7 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "validation_elements": {
                 "type": "array",
                 "items": "object",
-                "description": "Several elements (text, class) that must all be present in the same UI dump",
+                "description": "Several elements (text, class, content_desc, content_desc_pattern) that must all be present in the same UI dump",
             },
             "state_match_threshold": {
                 "type": "number",
@@ -721,11 +738,16 @@ class FlowService:
         Resolve the actual execution method based on request and flow settings.
 
         Priority:
-        1. Explicit request (if not "auto")
-        2. Flow's execution_method (if not "auto")
-        3. Flow's preferred_executor
-        4. Default to "server"
+        1. "server" if the flow has a strict tap: the companion app may not
+           know them (#27) and tap anyway
+        2. Explicit request (if not "auto")
+        3. Flow's execution_method (if not "auto")
+        4. Flow's preferred_executor
+        5. Default to "server"
         """
+        if contains_strict_tap(flow.steps):
+            return "server"
+
         # If explicit method requested (not auto), use it
         if requested_method and requested_method != "auto":
             return requested_method
@@ -848,7 +870,10 @@ class FlowService:
                 )
 
             # Check required fields
-            for field in schema.get("required", []):
+            required = schema.get("required", [])
+            if step_type == "tap" and step.get("strict"):
+                required = []  # Finds its element, coordinates are never used
+            for field in required:
                 value = step.get(field)
                 if value is None:
                     raise HTTPException(

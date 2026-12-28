@@ -132,6 +132,13 @@ function getFallbackSchema() {
 // ==========================================
 
 /**
+ * A strict tap finds its element and never uses x/y (#27)
+ */
+function isStrictTap(step) {
+    return step.step_type === 'tap' && step.strict === true;
+}
+
+/**
  * Validate a single flow step against the schema
  * @param {Object} step - The step to validate
  * @returns {Object} { valid: boolean, errors: string[] }
@@ -154,7 +161,7 @@ export async function validateStep(step) {
     }
 
     // Check required fields
-    const requiredFields = stepSchema.required || [];
+    const requiredFields = isStrictTap(step) ? [] : (stepSchema.required || []);
     for (const field of requiredFields) {
         if (step[field] === undefined || step[field] === null) {
             errors.push(`Missing required field: ${field} for step type ${step.step_type}`);
@@ -164,6 +171,7 @@ export async function validateStep(step) {
     // Type-specific validation
     switch (step.step_type) {
         case 'tap':
+            if (isStrictTap(step)) break;
             if (typeof step.x !== 'number' || step.x < 0) {
                 errors.push("x coordinate must be a positive number");
             }
@@ -334,7 +342,7 @@ export function validateStepSync(step) {
     }
 
     // Check required fields
-    const requiredFields = stepSchema.required || [];
+    const requiredFields = isStrictTap(step) ? [] : (stepSchema.required || []);
     for (const field of requiredFields) {
         if (step[field] === undefined || step[field] === null) {
             errors.push(`Missing required field: ${field}`);

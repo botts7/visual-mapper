@@ -128,7 +128,7 @@ export async function saveFlow(wizard) {
             stable_device_id: stableDeviceId,
             name: flowName,
             description: flowDescription || '',
-            steps: wizard.flowSteps,
+            steps: wizard.getStepsForSaving(),
             update_interval_seconds: updateIntervalSeconds,
             enabled: true,
             stop_on_error: false,

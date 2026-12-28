@@ -10,6 +10,7 @@ import logging
 import time
 from typing import Optional, List, Dict, Any
 
+from utils import strict_tap
 from utils.action_models import (
     ActionType,
     ActionDefinition,
@@ -348,7 +349,13 @@ class ActionExecutor:
         """
         step_type = step.get("step_type", "").lower()
 
-        if step_type == "tap":
+        if step_type == "tap" and step.get("strict"):
+            # Raises, and so ends the action, instead of using x/y (#27)
+            x, y = await strict_tap.locate(
+                self.adb_bridge, device_id, step.get("element")
+            )
+            await self.adb_bridge.tap(device_id, x, y)
+        elif step_type == "tap":
             await self.adb_bridge.tap(device_id, step["x"], step["y"])
         elif step_type == "swipe":
             await self.adb_bridge.swipe(

@@ -326,6 +326,7 @@ class FlowWizard {
                     wizardStep.y = step.y;
                     wizardStep.element_id = step.element_resource_id;
                     wizardStep.element = step.element;
+                    if (step.strict) wizardStep.strict = true;
                     break;
                 case 'swipe':
                     wizardStep.x1 = step.start_x;
@@ -367,6 +368,17 @@ class FlowWizard {
 
             return wizardStep;
         });
+    }
+
+    /**
+     * Steps to save or test from the wizard. Steps of an existing flow keep the
+     * fields the wizard does not know (strict, nested steps, conditions, ...).
+     */
+    getStepsForSaving() {
+        return this.flowSteps.map(({ _flowStep, _preExisting, ...step }) => ({
+            ...(_flowStep || {}),
+            ...step
+        }));
     }
 
     /**

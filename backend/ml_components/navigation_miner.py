@@ -206,6 +206,10 @@ class NavigationMiner:
 
         Converts flow step data into a TransitionAction for storage.
         """
+        if getattr(step, "strict", False):
+            # Would be replayed by coordinates, which a strict tap forbids (#27)
+            return None
+
         if step.step_type == "tap":
             return TransitionAction(
                 action_type="tap", x=step.x, y=step.y, description=step.description

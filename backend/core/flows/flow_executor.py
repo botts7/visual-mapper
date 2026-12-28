@@ -25,7 +25,7 @@ from .flow_models import (
     StepResult,
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
-from utils import anchored_selector
+from utils import anchored_selector, element_matcher, strict_tap
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
@@ -162,6 +162,10 @@ class FlowExecutor:
           (up to the previous capture_sensors or launch_app step)
         """
         skippable_steps = set()
+        if strict_tap.contains_strict_tap(flow.steps):
+            # A strict tap (#27) is there for its effect, and needs the steps
+            # that lead to its screen. Skipping any would report false success.
+            return skippable_steps
         device_id = flow.device_id
 
         # Navigation step types that can be skipped if their target capture is skippable
@@ -800,8 +804,14 @@ class FlowExecutor:
                             )
                         logger.warning(f"  Step {i+1} failed: {step.step_type}")
 
-                        if flow.stop_on_error:
-                            logger.info(f"  Stopping flow (stop_on_error=True)")
+                        # After a failed strict tap (#27) the next steps may be
+                        # on the wrong screen, so stop there as well.
+                        if flow.stop_on_error or strict_tap.contains_strict_tap(
+                            [step]
+                        ):
+                            logger.info(
+                                f"  Stopping flow (stop_on_error={flow.stop_on_error})"
+                            )
                             # Complete step log
                             step_log.completed_at = datetime.now().isoformat()
                             step_log.duration_ms = int(
@@ -1373,6 +1383,9 @@ class FlowExecutor:
             True if step succeeded, False otherwise
         """
         max_attempts = step.max_retries if step.retry_on_failure else 1
+        # A strict tap is sent at most once, also when it is inside a retried
+        # conditional or loop (#27)
+        strict_taps_before = result.strict_taps_sent
 
         for attempt in range(max_attempts):
             try:
@@ -1457,6 +1470,10 @@ class FlowExecutor:
                 if success:
                     return True
 
+                if result.strict_taps_sent > strict_taps_before:
+                    logger.warning("  Not retrying: a strict tap was already sent")
+                    return False
+
                 # Retry if more attempts available
                 if attempt < max_attempts - 1:
                     logger.info(
@@ -1466,7 +1483,10 @@ class FlowExecutor:
 
             except Exception as e:
                 logger.error(f"  Step execution error: {e}", exc_info=True)
-                if attempt == max_attempts - 1:
+                if (
+                    attempt == max_attempts - 1
+                    or result.strict_taps_sent > strict_taps_before
+                ):
                     result.error_message = str(e)
                     return False
                 else:
@@ -1780,6 +1800,9 @@ class FlowExecutor:
         If step description suggests navigation (contains 'Navigate to'),
         verifies the screen changed after tap.
         """
+        if getattr(step, "strict", False):
+            return await self._execute_strict_tap(device_id, step, result)
+
         tap_x = step.x
         tap_y = step.y
         element_meta = getattr(step, "element", None)
@@ -1800,7 +1823,12 @@ class FlowExecutor:
 
             try:
                 elements_response = await self.adb_bridge.get_ui_elements(
-                    device_id, bounds_only=False
+                    device_id,
+                    bounds_only=False,
+                    # A cached dump can be a fast one without content_desc
+                    force_refresh=bool(
+                        element_matcher.get(element_meta, "content_desc_pattern")
+                    ),
                 )
                 ui_elements = (
                     elements_response.get("elements", elements_response)
@@ -1815,6 +1843,10 @@ class FlowExecutor:
                     stored_bounds=stored_bounds,
                     element_path=element_path,
                     parent_path=parent_path,
+                    content_desc=element_matcher.get(element_meta, "content_desc"),
+                    content_desc_pattern=element_matcher.get(
+                        element_meta, "content_desc_pattern"
+                    ),
                 )
                 if match.found and match.bounds:
                     tap_x = int(match.bounds["x"] + (match.bounds["width"] / 2))
@@ -1917,6 +1949,52 @@ class FlowExecutor:
             except Exception as e:
                 logger.debug(f"  Could not verify navigation: {e}")
 
+        return True
+
+    async def _execute_strict_tap(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """
+        Tap one uniquely matched element, or nothing (#27, see strict_tap.py).
+
+        The tap is sent at most once. If the expected activity does not open,
+        that is reported, but unlike a normal tap it is not repeated.
+        """
+        tap_x, tap_y = await strict_tap.locate(
+            self.adb_bridge, device_id, step.element
+        )
+        logger.info(f"  [Strict tap] One match, tapping at ({tap_x}, {tap_y})")
+        # Counted first: a tap that raises may still have reached the device
+        result.strict_taps_sent += 1
+        try:
+            await self.adb_bridge.tap(device_id, tap_x, tap_y)
+        except Exception as e:
+            raise strict_tap.StrictTapError(f"tap failed: {e}") from e
+
+        if not step.expected_activity:
+            return True
+        await asyncio.sleep(0.8)  # Wait for screen transition
+        try:
+            activity = await self.adb_bridge.get_current_activity(device_id)
+        except Exception as e:
+            logger.debug(f"  Could not verify navigation: {e}")
+            return True
+        if self._activity_matches(activity, step.expected_activity):
+            return True
+
+        result.navigation_failures.append(
+            {
+                "step_description": step.description
+                or f"Strict tap at ({tap_x}, {tap_y})",
+                "expected_activity": step.expected_activity,
+                "actual_activity": activity,
+                "tap_coordinates": {"x": tap_x, "y": tap_y},
+            }
+        )
+        reason = f"tapped, but {step.expected_activity} did not open"
+        if result.strict_mode:
+            raise strict_tap.StrictTapError(reason)
+        logger.warning(f"  [Strict tap] {reason}, continuing (strict_mode=False)")
         return True
 
     async def _execute_swipe(
@@ -2542,9 +2620,19 @@ class FlowExecutor:
                 )
                 for sid in sensors_to_capture
             )
+            # A cached dump can also be a fast one without content_desc (#27)
+            needs_descriptions = any(
+                element_matcher.sensor_uses_content_desc(
+                    self.sensor_manager.get_sensor(device_id, sid)
+                    or self._find_sensor_by_stable_id(device_id, sid)
+                )
+                for sid in sensors_to_capture
+            )
             snapshot_time = freshness.utcnow()
             ui_elements = await self.adb_bridge.get_ui_elements(
-                device_id, force_refresh=has_age_label, bounds_only=False
+                device_id,
+                force_refresh=has_age_label or needs_descriptions,
+                bounds_only=False,
             )
 
             # 3. Extract each sensor and collect for batch publishing
@@ -2586,10 +2674,14 @@ class FlowExecutor:
                         }
 
                     anchored = getattr(sensor.source, "anchored", None)
+                    desc_spec = element_matcher.source_spec(sensor.source)
                     if anchored:
                         # #27: anchor is rechecked in this same snapshot, and a
                         # miss or an ambiguous match fails only this sensor.
                         match = self._anchored_match(ui_elements, anchored)
+                    elif desc_spec:
+                        # Same rule: one match or a failed read
+                        match = self._content_desc_match(ui_elements, desc_spec)
                     else:
                         match = self.element_finder.find_element(
                             ui_elements=ui_elements,
@@ -2617,7 +2709,7 @@ class FlowExecutor:
 
                     # Extract value from element's text using extraction rule
                     raw_text = match.element.get("text", "") if match.element else ""
-                    if anchored and match.element and not raw_text:
+                    if (anchored or desc_spec) and match.element and not raw_text:
                         raw_text = anchored_selector.element_text(match.element)
                     used_fallback = False
                     if raw_text:
@@ -2672,7 +2764,8 @@ class FlowExecutor:
 
                     # Check if element moved significantly from stored position
                     if (
-                        match.method not in ("stored_bounds", "anchored")
+                        match.method
+                        not in ("stored_bounds", "anchored", "content_desc_unique")
                         and stored_bounds
                         and match.bounds
                     ):
@@ -2839,6 +2932,24 @@ class FlowExecutor:
             message="",
         )
 
+    @staticmethod
+    def _content_desc_match(ui_elements, spec) -> ElementMatch:
+        """The one element with this description (#27), as an ElementMatch."""
+        element, reason = element_matcher.find_unique(ui_elements, spec)
+        if element is None:
+            return ElementMatch(
+                found=False,
+                method="content_desc_unique",
+                message=f"content_desc: {reason}",
+            )
+        return ElementMatch(
+            found=True,
+            element=element,
+            bounds=element.get("bounds"),
+            method="content_desc_unique",
+            confidence=1.0,
+        )
+
     def _find_sensor_by_stable_id(self, current_device_id: str, sensor_id: str):
         """
         Try to find a sensor that may have been created on a different device port
@@ -2873,6 +2984,8 @@ class FlowExecutor:
             {
                 "text": "Expected Text",
                 "class": "android.widget.TextView"  # optional
+                "content_desc": "Whole description"  # optional (#27)
+                "content_desc_pattern": "Regex for all of it"  # optional (#27)
             }
         """
         # validation_elements (#27): several elements, all required, checked
@@ -2887,8 +3000,14 @@ class FlowExecutor:
         logger.debug(f"  Validating screen for elements: {expected}")
 
         try:
-            # One snapshot for every required element
-            ui_elements = await self.adb_bridge.get_ui_elements(device_id)
+            # One snapshot for every required element. A cached one can be a
+            # fast dump without content_desc.
+            needs_descriptions = any(
+                element_matcher.uses_content_desc(spec) for spec in expected
+            )
+            ui_elements = await self.adb_bridge.get_ui_elements(
+                device_id, **({"force_refresh": True} if needs_descriptions else {})
+            )
 
             missing = [
                 spec
@@ -2911,7 +3030,10 @@ class FlowExecutor:
 
     @staticmethod
     def _validation_matches(element: Dict[str, Any], spec: Dict[str, Any]) -> bool:
-        """Text is a case-insensitive substring match (as before); class exact."""
+        """Text is a case-insensitive substring match (as before); class exact.
+        content_desc and content_desc_pattern cover the whole description (#27)."""
+        if not element_matcher.content_desc_matches(element, spec):
+            return False
         expected_text = spec.get("text")
         expected_class = spec.get("class")
         if expected_text:
@@ -3036,6 +3158,8 @@ class FlowExecutor:
         Condition types:
         - "element_exists:text=Hello" - Check if UI element with text exists
         - "element_exists:resource-id=button_ok" - Check by resource ID
+        - "element_exists:content-desc=Start" - Whole accessibility description
+        - "element_exists:content-desc~=Start.*" - Regex for the whole description
         - "var:counter>5" - Compare variable value
         - "var:status==success" - String comparison
         - "screen_activity:MainActivity" - Check current activity
@@ -3072,8 +3196,9 @@ class FlowExecutor:
 
             return True
 
-        except LoopControlSignal:
-            # break_loop / continue_loop belong to the enclosing loop (#28)
+        except (LoopControlSignal, strict_tap.StrictTapError):
+            # break_loop / continue_loop belong to the enclosing loop (#28).
+            # A failed strict tap ends everything around it (#27).
             raise
         except Exception as e:
             logger.error(f"  Conditional evaluation failed: {e}")
@@ -3086,6 +3211,8 @@ class FlowExecutor:
         Supported formats:
         - element_exists:text=Hello
         - element_exists:resource-id=btn_ok
+        - element_exists:content-desc=Start (whole description)
+        - element_exists:content-desc~=Start.* (regex, whole description)
         - var:name==value
         - var:count>5
         - screen_activity:MainActivity
@@ -3095,6 +3222,18 @@ class FlowExecutor:
                 # Check if UI element exists
                 criteria = condition[15:]  # Remove prefix
                 key, value = criteria.split("=", 1)
+
+                desc_spec = element_matcher.condition_spec(condition)
+                if desc_spec:
+                    # A cached dump can be a fast one without content_desc
+                    ui_elements = await self.adb_bridge.get_ui_elements(
+                        device_id, force_refresh=True
+                    )
+                    return any(
+                        element_matcher.content_desc_matches(elem, desc_spec)
+                        for elem in ui_elements
+                    )
+
                 ui_elements = await self.adb_bridge.get_ui_elements(device_id)
 
                 for elem in ui_elements:
@@ -3193,8 +3332,9 @@ class FlowExecutor:
 
         try:
             return await handler(device_id, step, result)
-        except LoopControlSignal:
-            # Not a failure: let it reach the nearest enclosing loop (#28)
+        except (LoopControlSignal, strict_tap.StrictTapError):
+            # Loop control is not a failure: let it reach the enclosing loop
+            # (#28). A failed strict tap must not be skipped over (#27).
             raise
         except Exception as e:
             logger.error(f"  Nested step {step.step_type} failed: {e}")
