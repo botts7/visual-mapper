@@ -9,15 +9,15 @@ to ensure sensors persist across wireless debugging port changes.
 """
 
 import json
-import os
 import uuid
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import Callable, Dict, List, Optional, Tuple
 from datetime import datetime, timezone
 import logging
 
 from .sensor_models import SensorDefinition, SensorList
 from services.device_identity import get_device_identity_resolver
+from utils.entry_file_store import EntryFileError, EntryFileStore, InvalidEntry
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,14 @@ class SensorManager:
         """
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._store = EntryFileStore(
+            kind="sensor",
+            entry_model=SensorDefinition,
+            id_key="sensor_id",
+            name_path=("friendly_name",),
+            list_model=SensorList,
+            entries_key="sensors",
+        )
         logger.info(f"[SensorManager] Initialized with data_dir={self.data_dir}")
 
     def _load_all_sensors(self):
@@ -56,37 +64,18 @@ class SensorManager:
         safe_device_id = resolver.sanitize_for_filename(device_id)
         return self.data_dir / f"sensors_{safe_device_id}.json"
 
-    def _load_sensor_list(self, device_id: str) -> SensorList:
-        """Load sensor list from file"""
-        sensor_file = self._get_sensor_file(device_id)
-
-        if not sensor_file.exists():
-            logger.info(
-                f"[SensorManager] No sensor file for {device_id}, creating empty list"
-            )
-            return SensorList(device_id=device_id, sensors=[])
-
+    def _read_sensors(self, sensor_file: Path) -> List[SensorDefinition]:
+        """Sensors of a file for read-only use; none if it cannot be read"""
         try:
-            with open(sensor_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return SensorList(**data)
-        except Exception as e:
-            logger.error(f"[SensorManager] Failed to load sensors for {device_id}: {e}")
-            return SensorList(device_id=device_id, sensors=[])
+            return self._store.load(sensor_file, "").document.sensors
+        except EntryFileError:
+            return []  # Already logged by the store
 
-    def _save_sensor_list(self, sensor_list: SensorList) -> bool:
-        """Save sensor list to file"""
-        sensor_file = self._get_sensor_file(sensor_list.device_id)
-
+    def _save_sensor_list(self, sensor_file: Path, sensor_list: SensorList) -> bool:
+        """Save sensor list to the file it was loaded from"""
         try:
             sensor_list.last_modified = datetime.now(timezone.utc)
-            with open(sensor_file, "w", encoding="utf-8") as f:
-                json.dump(
-                    sensor_list.model_dump(mode="json"),
-                    f,
-                    indent=2,
-                    default=str,  # Handle datetime serialization
-                )
+            self._store.save(sensor_file, sensor_list)
             logger.info(
                 f"[SensorManager] Saved {len(sensor_list.sensors)} sensors for {sensor_list.device_id}"
             )
@@ -109,16 +98,19 @@ class SensorManager:
 
         Raises:
             ValueError: If sensor_id already exists
+            EntryFileError: If the device's sensor file cannot be read
         """
         # Generate sensor ID if not provided
         if not sensor.sensor_id or sensor.sensor_id == "":
             sensor.sensor_id = self._generate_sensor_id(sensor.device_id)
 
         # Load existing sensors
-        sensor_list = self._load_sensor_list(sensor.device_id)
+        sensor_file = self._get_sensor_file(sensor.device_id)
+        loaded = self._store.load(sensor_file, sensor.device_id)
+        sensor_list = loaded.document
 
         # Check for duplicate ID
-        if any(s.sensor_id == sensor.sensor_id for s in sensor_list.sensors):
+        if sensor.sensor_id in loaded.ids:
             raise ValueError(
                 f"Sensor ID {sensor.sensor_id} already exists for device {sensor.device_id}"
             )
@@ -132,7 +124,7 @@ class SensorManager:
         sensor_list.sensors.append(sensor)
 
         # Save
-        if not self._save_sensor_list(sensor_list):
+        if not self._save_sensor_list(sensor_file, sensor_list):
             raise RuntimeError(f"Failed to save sensor {sensor.sensor_id}")
 
         logger.info(
@@ -148,27 +140,20 @@ class SensorManager:
         First tries direct file, then searches all files for matching sensor_id.
         """
         # First try direct file load
-        sensor_list = self._load_sensor_list(device_id)
-        for sensor in sensor_list.sensors:
+        for sensor in self._read_sensors(self._get_sensor_file(device_id)):
             if sensor.sensor_id == sensor_id:
                 return sensor
 
         # If not found, search all sensor files (handles stable_device_id queries)
         for sensor_file in self.data_dir.glob("sensors_*.json"):
-            try:
-                with open(sensor_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    file_sensor_list = SensorList(**data)
-                    for sensor in file_sensor_list.sensors:
-                        if sensor.sensor_id == sensor_id:
-                            # Also check device_id or stable_device_id matches
-                            if (
-                                sensor.device_id == device_id
-                                or sensor.stable_device_id == device_id
-                            ):
-                                return sensor
-            except Exception as e:
-                logger.error(f"[SensorManager] Failed to load {sensor_file}: {e}")
+            for sensor in self._read_sensors(sensor_file):
+                if sensor.sensor_id == sensor_id:
+                    # Also check device_id or stable_device_id matches
+                    if (
+                        sensor.device_id == device_id
+                        or sensor.stable_device_id == device_id
+                    ):
+                        return sensor
 
         return None
 
@@ -191,13 +176,7 @@ class SensorManager:
         if device_id is None:
             all_sensors = []
             for sensor_file in self.data_dir.glob("sensors_*.json"):
-                try:
-                    with open(sensor_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        file_sensor_list = SensorList(**data)
-                        all_sensors.extend(file_sensor_list.sensors)
-                except Exception as e:
-                    logger.error(f"[SensorManager] Failed to load {sensor_file}: {e}")
+                all_sensors.extend(self._read_sensors(sensor_file))
             return all_sensors
 
         # Collect sensors from direct file AND other files with matching stable_device_id
@@ -207,8 +186,7 @@ class SensorManager:
         seen_sensor_ids = set()
 
         # First try direct file load (for network device_id)
-        sensor_list = self._load_sensor_list(device_id)
-        for sensor in sensor_list.sensors:
+        for sensor in self._read_sensors(self._get_sensor_file(device_id)):
             if sensor.sensor_id not in seen_sensor_ids:
                 all_matching_sensors.append(sensor)
                 seen_sensor_ids.add(sensor.sensor_id)
@@ -216,23 +194,58 @@ class SensorManager:
         # Also search all sensor files for sensors matching device_id or stable_device_id
         # This handles queries with stable device ID and finds sensors in other files
         for sensor_file in self.data_dir.glob("sensors_*.json"):
-            try:
-                with open(sensor_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    file_sensor_list = SensorList(**data)
-                    # Check each sensor's device_id and stable_device_id
-                    for sensor in file_sensor_list.sensors:
-                        if sensor.sensor_id not in seen_sensor_ids:
-                            if (
-                                sensor.device_id == device_id
-                                or sensor.stable_device_id == device_id
-                            ):
-                                all_matching_sensors.append(sensor)
-                                seen_sensor_ids.add(sensor.sensor_id)
-            except Exception as e:
-                logger.error(f"[SensorManager] Failed to load {sensor_file}: {e}")
+            # Check each sensor's device_id and stable_device_id
+            for sensor in self._read_sensors(sensor_file):
+                if sensor.sensor_id not in seen_sensor_ids:
+                    if (
+                        sensor.device_id == device_id
+                        or sensor.stable_device_id == device_id
+                    ):
+                        all_matching_sensors.append(sensor)
+                        seen_sensor_ids.add(sensor.sensor_id)
 
         return all_matching_sensors
+
+    def load_device_sensors(
+        self, device_id: str
+    ) -> Tuple[List[SensorDefinition], List[InvalidEntry]]:
+        """
+        A device's sensors and the invalid entries of its sensor file.
+
+        Unlike get_all_sensors, this does not pass off an unreadable file as a
+        device without sensors.
+
+        Raises:
+            EntryFileError: If the device's sensor file cannot be read
+        """
+        loaded = self._store.load(self._get_sensor_file(device_id), device_id)
+
+        # Sensors in other files can be listed under either of the device's IDs
+        resolver = get_device_identity_resolver(str(self.data_dir))
+        sensors = {}
+        for any_id in (device_id, resolver.resolve_any_id(device_id)):
+            for sensor in self.get_all_sensors(any_id):
+                sensors.setdefault(sensor.sensor_id, sensor)
+        return list(sensors.values()), loaded.invalid
+
+    def is_sensor_id_used(self, sensor_id: str) -> bool:
+        """
+        Whether any device has this sensor ID, including in invalid entries.
+
+        For a file that cannot be read, the ID counts as used if the file
+        contains its text.
+        """
+        for sensor_file in self.data_dir.glob("sensors_*.json"):
+            try:
+                if sensor_id in self._store.load(sensor_file, "").ids:
+                    return True
+            except EntryFileError:  # Already logged by the store
+                try:
+                    if sensor_id.encode("utf-8") in sensor_file.read_bytes():
+                        return True
+                except OSError:
+                    return True  # Cannot tell, so do not risk a clash
+        return False
 
     def remap_device_endpoint(
         self, stable_device_id: str, new_device_id: str
@@ -255,11 +268,9 @@ class SensorManager:
         updated: List[SensorDefinition] = []
         for sensor_file in self.data_dir.glob("sensors_*.json"):
             try:
-                with open(sensor_file, "r", encoding="utf-8") as f:
-                    sensor_list = SensorList(**json.load(f))
-            except Exception as e:
-                logger.error(f"[SensorManager] Failed to load {sensor_file}: {e}")
-                continue
+                sensor_list = self._store.load(sensor_file, "").document
+            except EntryFileError:
+                continue  # Already logged by the store
 
             old_ids = set()
             for sensor in sensor_list.sensors:
@@ -276,16 +287,11 @@ class SensorManager:
             if sensor_list.device_id in old_ids:
                 sensor_list.device_id = new_device_id
 
-            try:
-                sensor_list.last_modified = datetime.now(timezone.utc)
-                with open(sensor_file, "w", encoding="utf-8") as f:
-                    json.dump(sensor_list.model_dump(mode="json"), f, indent=2, default=str)
+            if self._save_sensor_list(sensor_file, sensor_list):
                 logger.info(
                     f"[SensorManager] Remapped sensors in {sensor_file.name}: "
                     f"{sorted(old_ids)} -> {new_device_id}"
                 )
-            except Exception as e:
-                logger.error(f"[SensorManager] Failed to save {sensor_file}: {e}")
 
         return updated
 
@@ -301,8 +307,10 @@ class SensorManager:
 
         Raises:
             ValueError: If sensor doesn't exist
+            EntryFileError: If the device's sensor file cannot be read
         """
-        sensor_list = self._load_sensor_list(sensor.device_id)
+        sensor_file = self._get_sensor_file(sensor.device_id)
+        sensor_list = self._store.load(sensor_file, sensor.device_id).document
 
         # Find and update sensor
         found = False
@@ -319,7 +327,7 @@ class SensorManager:
             )
 
         # Save
-        if not self._save_sensor_list(sensor_list):
+        if not self._save_sensor_list(sensor_file, sensor_list):
             raise RuntimeError(f"Failed to update sensor {sensor.sensor_id}")
 
         logger.info(f"[SensorManager] Updated sensor {sensor.sensor_id}")
@@ -340,72 +348,61 @@ class SensorManager:
             True if deleted, False if not found
         """
         # First try direct file load
-        sensor_list = self._load_sensor_list(device_id)
-
-        # Find and remove sensor
-        original_count = len(sensor_list.sensors)
-        sensor_list.sensors = [
-            s for s in sensor_list.sensors if s.sensor_id != sensor_id
-        ]
-
-        if len(sensor_list.sensors) < original_count:
-            # Found and removed - save
-            if not self._save_sensor_list(sensor_list):
-                raise RuntimeError(f"Failed to delete sensor {sensor_id}")
+        direct_file = self._get_sensor_file(device_id)
+        if self._delete_from_file(direct_file, lambda s: s.sensor_id == sensor_id):
             logger.info(f"[SensorManager] Deleted sensor {sensor_id}")
             return True
 
         # If not found in direct file, search all sensor files
         for sensor_file in self.data_dir.glob("sensors_*.json"):
-            try:
-                with open(sensor_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    file_sensor_list = SensorList(**data)
-
-                # Check if sensor exists in this file with matching device/stable ID
-                matching_sensor = None
-                for sensor in file_sensor_list.sensors:
-                    if sensor.sensor_id == sensor_id:
-                        if (
-                            sensor.device_id == device_id
-                            or sensor.stable_device_id == device_id
-                        ):
-                            matching_sensor = sensor
-                            break
-
-                if matching_sensor:
-                    # Remove and save
-                    original_count = len(file_sensor_list.sensors)
-                    file_sensor_list.sensors = [
-                        s for s in file_sensor_list.sensors if s.sensor_id != sensor_id
-                    ]
-
-                    if len(file_sensor_list.sensors) < original_count:
-                        if not self._save_sensor_list(file_sensor_list):
-                            raise RuntimeError(f"Failed to delete sensor {sensor_id}")
-                        logger.info(
-                            f"[SensorManager] Deleted sensor {sensor_id} from {sensor_file.name}"
-                        )
-                        return True
-
-            except Exception as e:
-                logger.error(f"[SensorManager] Failed to process {sensor_file}: {e}")
+            if self._delete_from_file(
+                sensor_file,
+                lambda s: s.sensor_id == sensor_id
+                and device_id in (s.device_id, s.stable_device_id),
+            ):
+                logger.info(
+                    f"[SensorManager] Deleted sensor {sensor_id} from {sensor_file.name}"
+                )
+                return True
 
         logger.warning(f"[SensorManager] Sensor {sensor_id} not found for deletion")
         return False
 
+    def _delete_from_file(
+        self, sensor_file: Path, matches: Callable[[SensorDefinition], bool]
+    ) -> bool:
+        """Remove matching sensors from one file; False if there were none"""
+        try:
+            sensor_list = self._store.load(sensor_file, "").document
+        except EntryFileError:
+            return False  # Already logged by the store
+
+        kept = [s for s in sensor_list.sensors if not matches(s)]
+        if len(kept) == len(sensor_list.sensors):
+            return False
+
+        sensor_list.sensors = kept
+        if not self._save_sensor_list(sensor_file, sensor_list):
+            raise RuntimeError(f"Failed to delete sensor from {sensor_file.name}")
+        return True
+
     def delete_all_sensors(self, device_id: str) -> int:
         """
-        Delete all sensors for a device
+        Delete all sensors for a device (entries that are invalid are kept)
 
         Returns:
             Number of sensors deleted
+
+        Raises:
+            EntryFileError: If the device's sensor file cannot be read
         """
-        sensor_list = self._load_sensor_list(device_id)
+        sensor_file = self._get_sensor_file(device_id)
+        sensor_list = self._store.load(sensor_file, device_id).document
         count = len(sensor_list.sensors)
 
         sensor_list.sensors = []
-        self._save_sensor_list(sensor_list)
+        if not self._save_sensor_list(sensor_file, sensor_list):
+            raise RuntimeError(f"Failed to delete sensors for {device_id}")
 
         logger.info(f"[SensorManager] Deleted {count} sensors for device {device_id}")
         return count
@@ -423,8 +420,14 @@ class SensorManager:
         return devices
 
     def export_sensors(self, device_id: str) -> Dict:
-        """Export all sensors for a device as JSON"""
-        sensor_list = self._load_sensor_list(device_id)
+        """
+        Export all sensors for a device as JSON
+
+        Raises:
+            EntryFileError: If the device's sensor file cannot be read
+        """
+        sensor_file = self._get_sensor_file(device_id)
+        sensor_list = self._store.load(sensor_file, device_id).document
         return sensor_list.model_dump(mode="json")
 
     def import_sensors(
@@ -450,24 +453,30 @@ class SensorManager:
                 for sensor in imported_list.sensors:
                     sensor.device_id = device_id
 
+            # Raises if the current file cannot be read
+            sensor_file = self._get_sensor_file(imported_list.device_id)
+            loaded = self._store.load(sensor_file, imported_list.device_id)
+
             if replace:
-                # Replace all sensors
-                self._save_sensor_list(imported_list)
+                # Replace all sensors (entries that are invalid are kept)
+                result_list = imported_list
                 count = len(imported_list.sensors)
             else:
                 # Merge with existing sensors
-                existing_list = self._load_sensor_list(imported_list.device_id)
+                result_list = loaded.document
 
                 # Add new sensors (skip duplicates)
-                existing_ids = {s.sensor_id for s in existing_list.sensors}
+                existing_ids = loaded.ids
                 added = 0
                 for sensor in imported_list.sensors:
                     if sensor.sensor_id not in existing_ids:
-                        existing_list.sensors.append(sensor)
+                        result_list.sensors.append(sensor)
                         added += 1
 
-                self._save_sensor_list(existing_list)
                 count = added
+
+            if not self._save_sensor_list(sensor_file, result_list):
+                raise RuntimeError(f"could not save {sensor_file.name}")
 
             logger.info(
                 f"[SensorManager] Imported {count} sensors for device {imported_list.device_id}"

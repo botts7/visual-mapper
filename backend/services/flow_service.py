@@ -198,6 +198,7 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "expected_activity",
             "expected_ui_elements",
             "validation_element",
+            "validation_elements",
             "state_match_threshold",
             "recovery_action",
             "ui_elements_required",
@@ -216,6 +217,11 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "validation_element": {
                 "type": "object",
                 "description": "Single element to verify presence",
+            },
+            "validation_elements": {
+                "type": "array",
+                "items": "object",
+                "description": "Several elements (text, class) that must all be present in the same UI dump",
             },
             "state_match_threshold": {
                 "type": "number",
@@ -526,7 +532,7 @@ class FlowService:
         # Update flow
         success = self.flow_manager.update_flow(flow)
         if not success:
-            raise HTTPException(status_code=404, detail=f"Flow {flow_id} not found")
+            raise self._change_failed("update", device_id, flow_id)
 
         result = flow.dict()
         if warning:
@@ -540,8 +546,19 @@ class FlowService:
         """
         success = self.flow_manager.delete_flow(device_id, flow_id)
         if not success:
-            raise HTTPException(status_code=404, detail=f"Flow {flow_id} not found")
+            raise self._change_failed("delete", device_id, flow_id)
         return True
+
+    def _change_failed(
+        self, change: str, device_id: str, flow_id: str
+    ) -> HTTPException:
+        """The error for a flow that was not updated or deleted"""
+        if self.flow_manager.get_flow(device_id, flow_id):
+            return HTTPException(
+                status_code=500,
+                detail=f"Failed to {change} flow {flow_id} (check server logs)",
+            )
+        return HTTPException(status_code=404, detail=f"Flow {flow_id} not found")
 
     def get_flow(self, device_id: str, flow_id: str) -> Dict[str, Any]:
         """

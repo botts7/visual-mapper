@@ -13,13 +13,21 @@ as defined by Home Assistant's sensor platform.
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Any
 from datetime import datetime
 import logging
 import re
 from routes import get_deps
+from services.device_identity import get_device_identity_resolver
 from services.sensor_publish import should_publish_cached_state
+from services.sensor_transfer import (
+    SensorImporter,
+    announce_sensors,
+    export_device_sensors,
+    resolve_target_ids,
+)
 from core.sensors.sensor_models import SensorDefinition, TextExtractionRule
+from core.sensors.freshness import carry_over_state
 from core.sensors.text_extractor import TextExtractor
 from core.mqtt.ha_device_classes import (
     validate_unit_for_device_class,
@@ -335,6 +343,35 @@ async def get_sensors(device_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# Must stay above /sensors/{device_id}/{sensor_id}, which would match it too
+@router.get("/sensors/{device_id}/export")
+async def export_sensors(device_id: str):
+    """
+    Export all sensors for a device as JSON.
+    Returns a downloadable format with all sensor configurations.
+    Entries that are invalid and so could not be exported are listed in errors.
+    """
+    deps = get_deps()
+    try:
+        if not deps.sensor_manager:
+            raise HTTPException(status_code=503, detail="SensorManager not initialized")
+
+        exported = export_device_sensors(deps.sensor_manager, device_id)
+        return {
+            "device_id": device_id,
+            "export_version": "1.0",
+            "exported_at": datetime.now().isoformat(),
+            "sensors": exported["sensors"],
+            "count": len(exported["sensors"]),
+            "errors": exported["errors"],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[API] Failed to export sensors for {device_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.get("/sensors/{device_id}/{sensor_id}")
 async def get_sensor(device_id: str, sensor_id: str):
     """Get a specific sensor"""
@@ -367,6 +404,19 @@ async def update_sensor(sensor: SensorDefinition):
         )
         if validation_error:
             raise HTTPException(status_code=400, detail=validation_error)
+
+        stored = deps.sensor_manager.get_sensor(sensor.device_id, sensor.sensor_id)
+        # Keep freshness opt-in and history (#26) when the editor sends a
+        # sensor without them.
+        carry_over_state(sensor, stored)
+        # The sensor editor rebuilds `source` without `anchored` (#27); keep
+        # the stored selector unless the request sent one (or an explicit null).
+        if (
+            stored
+            and getattr(stored.source, "anchored", None)
+            and "anchored" not in sensor.source.model_fields_set
+        ):
+            sensor.source.anchored = stored.source.anchored
 
         updated_sensor = deps.sensor_manager.update_sensor(sensor)
 
@@ -771,57 +821,13 @@ async def resume_sensor_updates(device_id: str):
 
 
 # =============================================================================
-# BULK SENSOR IMPORT/EXPORT
+# BULK SENSOR IMPORT (export is next to the single sensor routes)
 # =============================================================================
-
-
-@router.get("/sensors/{device_id}/export")
-async def export_sensors(device_id: str):
-    """
-    Export all sensors for a device as JSON.
-    Returns a downloadable format with all sensor configurations.
-    """
-    deps = get_deps()
-    try:
-        if not deps.sensor_manager:
-            raise HTTPException(status_code=503, detail="SensorManager not initialized")
-
-        sensors = deps.sensor_manager.get_sensors(device_id)
-        if not sensors:
-            return {
-                "device_id": device_id,
-                "export_version": "1.0",
-                "exported_at": datetime.now().isoformat(),
-                "sensors": [],
-                "count": 0,
-            }
-
-        # Convert sensors to export format
-        export_data = []
-        for sensor in sensors:
-            sensor_dict = sensor.model_dump() if hasattr(sensor, "model_dump") else sensor.dict()
-            # Remove runtime-specific fields that shouldn't be exported
-            sensor_dict.pop("last_updated", None)
-            sensor_dict.pop("last_value", None)
-            export_data.append(sensor_dict)
-
-        return {
-            "device_id": device_id,
-            "export_version": "1.0",
-            "exported_at": datetime.now().isoformat(),
-            "sensors": export_data,
-            "count": len(export_data),
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[API] Failed to export sensors for {device_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 class BulkSensorImport(BaseModel):
     """Model for bulk sensor import"""
-    sensors: List[Dict[str, Any]]
+    sensors: List[Any]  # Checked one by one, so a bad one does not stop the rest
     overwrite_existing: bool = False  # If true, overwrite sensors with same name
     skip_duplicates: bool = True  # If true, skip sensors with duplicate names
 
@@ -833,95 +839,45 @@ async def import_sensors(device_id: str, import_data: BulkSensorImport):
 
     Options:
     - overwrite_existing: If true, update existing sensors with same friendly_name
-    - skip_duplicates: If true, skip sensors with duplicate names (default)
+    - skip_duplicates: If true, skip sensors with duplicate names (default).
+      If false, they are reported as errors.
+
+    A sensor that cannot be imported is listed in errors, the others still are
+    imported. Sensors keep their ID unless it is already in use.
     """
     deps = get_deps()
     try:
         if not deps.sensor_manager:
             raise HTTPException(status_code=503, detail="SensorManager not initialized")
 
-        results = {
-            "imported": 0,
-            "skipped": 0,
-            "updated": 0,
-            "errors": [],
-            "details": [],
-        }
-
-        existing_sensors = deps.sensor_manager.get_sensors(device_id)
-        existing_names = {s.friendly_name.lower().strip() for s in existing_sensors}
-        existing_by_name = {s.friendly_name.lower().strip(): s for s in existing_sensors}
-
-        for sensor_data in import_data.sensors:
-            try:
-                friendly_name = sensor_data.get("friendly_name", "").strip()
-                if not friendly_name:
-                    results["errors"].append({"sensor": sensor_data, "error": "Missing friendly_name"})
-                    continue
-
-                name_lower = friendly_name.lower()
-
-                # Check for duplicate
-                if name_lower in existing_names:
-                    if import_data.overwrite_existing:
-                        # Update existing sensor
-                        existing = existing_by_name[name_lower]
-                        sensor_data["sensor_id"] = existing.sensor_id
-                        sensor_data["device_id"] = device_id
-
-                        updated = deps.sensor_manager.update_sensor(device_id, existing.sensor_id, sensor_data)
-                        if updated:
-                            results["updated"] += 1
-                            results["details"].append({"name": friendly_name, "action": "updated"})
-                        else:
-                            results["errors"].append({"sensor": friendly_name, "error": "Failed to update"})
-                    elif import_data.skip_duplicates:
-                        results["skipped"] += 1
-                        results["details"].append({"name": friendly_name, "action": "skipped (duplicate)"})
-                    else:
-                        results["errors"].append({"sensor": friendly_name, "error": "Duplicate name exists"})
-                else:
-                    # Create new sensor
-                    sensor_data["device_id"] = device_id
-
-                    # Generate new sensor_id if not provided
-                    if not sensor_data.get("sensor_id"):
-                        import uuid
-                        sensor_data["sensor_id"] = str(uuid.uuid4())[:8]
-
-                    # Validate regex if present
-                    extraction_rule = sensor_data.get("extraction_rule")
-                    if extraction_rule and extraction_rule.get("method") == "regex":
-                        pattern = extraction_rule.get("pattern", "")
-                        valid, error = validate_regex_pattern(pattern)
-                        if not valid:
-                            results["errors"].append({"sensor": friendly_name, "error": error})
-                            continue
-
-                    created = deps.sensor_manager.create_sensor(device_id, sensor_data)
-                    if created:
-                        results["imported"] += 1
-                        results["details"].append({"name": friendly_name, "action": "imported"})
-                        existing_names.add(name_lower)
-                    else:
-                        results["errors"].append({"sensor": friendly_name, "error": "Failed to create"})
-
-            except Exception as e:
-                results["errors"].append({
-                    "sensor": sensor_data.get("friendly_name", "unknown"),
-                    "error": str(e)
-                })
+        resolver = get_device_identity_resolver(str(deps.sensor_manager.data_dir))
+        connection_id, stable_id = await resolve_target_ids(
+            deps.adb_bridge, resolver, device_id
+        )
+        result = SensorImporter(
+            deps.sensor_manager,
+            connection_id,
+            stable_id,
+            validate=validate_sensor_config,
+            overwrite_existing=import_data.overwrite_existing,
+            skip_duplicates=import_data.skip_duplicates,
+        ).run(import_data.sensors)
+        await announce_sensors(deps.mqtt_manager, result.saved)
 
         logger.info(
             f"[API] Bulk import for {device_id}: "
-            f"{results['imported']} imported, {results['updated']} updated, "
-            f"{results['skipped']} skipped, {len(results['errors'])} errors"
+            f"{result.imported} imported, {result.updated} updated, "
+            f"{result.skipped} skipped, {len(result.errors)} errors"
         )
 
         return {
             "success": True,
             "device_id": device_id,
-            **results,
+            "imported": result.imported,
+            "skipped": result.skipped,
+            "updated": result.updated,
+            "errors": result.errors,
+            "details": result.details,
         }
     except HTTPException:
         raise

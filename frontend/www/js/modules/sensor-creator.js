@@ -125,6 +125,10 @@ class SensorCreator {
         // Populate form with element data
         this._populateForm(element, elementIndex);
 
+        // Dialog is reused: a new sensor starts with freshness tracking off
+        document.getElementById('trackFreshness').checked = false;
+        document.getElementById('sourceTimePattern').value = '';
+
         // Apply pre-fill options from suggestions (override defaults)
         if (options.name) {
             const nameInput = document.getElementById('sensorName');
@@ -333,6 +337,19 @@ class SensorCreator {
                     <div class="form-group">
                         <label class="form-label">Update Interval (seconds)</label>
                         <input type="number" id="updateInterval" value="60" min="5" max="3600" class="form-input">
+                    </div>
+
+                    <!-- Freshness tracking (#26) -->
+                    <div class="form-group">
+                        <label class="form-checkbox-label">
+                            <input type="checkbox" id="trackFreshness">
+                            Track freshness (last attempt, last success, source time and failures as attributes)
+                        </label>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Age label in the app (optional, needs Track freshness)</label>
+                        <input type="text" id="sourceTimePattern" placeholder="e.g., Letzte Aktualisierung:.*" class="form-input">
+                        <small style="color: var(--text-secondary); font-size: 12px;">Regex for a label like "Updated 4 minutes ago" on the same screen. Fills source time. German and English.</small>
                     </div>
 
                     <!-- Preview -->
@@ -571,6 +588,8 @@ class SensorCreator {
         document.getElementById('stateClass').value = sensor.state_class || 'none';
         document.getElementById('sensorIcon').value = sensor.icon || 'mdi:cellphone';
         document.getElementById('updateInterval').value = sensor.update_interval_seconds;
+        document.getElementById('trackFreshness').checked = sensor.track_freshness || false;
+        document.getElementById('sourceTimePattern').value = sensor.source_time_pattern || '';
         document.getElementById('extractNumeric').checked = sensor.extraction_rule.extract_numeric || false;
         document.getElementById('removeUnit').checked = sensor.extraction_rule.remove_unit || false;
         document.getElementById('fallbackValue').value = sensor.extraction_rule.fallback_value || '';
@@ -1045,10 +1064,14 @@ class SensorCreator {
                 element_class: this.currentElement.class || null,
                 element_resource_id: this.currentElement.resource_id || null,
                 screen_activity: this.screenActivity || null,
-                custom_bounds: this.currentElement.bounds || null
+                custom_bounds: this.currentElement.bounds || null,
+                // Anchored selector (#27) has no form fields yet: keep it on edit
+                anchored: (this.editMode && this.editingSensor.source && this.editingSensor.source.anchored) || null
             },
             extraction_rule: this._buildExtractionRule(),
             update_interval_seconds: parseInt(document.getElementById('updateInterval').value),
+            track_freshness: document.getElementById('trackFreshness').checked,
+            source_time_pattern: document.getElementById('sourceTimePattern').value.trim() || null,
             enabled: this.editMode ? this.editingSensor.enabled : true
         };
 

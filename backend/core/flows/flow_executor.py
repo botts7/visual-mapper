@@ -25,10 +25,13 @@ from .flow_models import (
     StepResult,
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
+from utils import anchored_selector
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
 from core.navigation_manager import NavigationManager
+from core.sensors import freshness, source_time
+from services.sensor_publish import sensor_attributes
 from ml_components.navigation_models import compute_screen_id, extract_ui_landmarks
 
 logger = logging.getLogger(__name__)
@@ -452,7 +455,7 @@ class FlowExecutor:
 
         # Ensure both are naive for comparison (strip timezone if present)
         if hasattr(last_updated, 'tzinfo') and last_updated.tzinfo is not None:
-            last_updated = last_updated.replace(tzinfo=None)
+            last_updated = last_updated.astimezone(timezone.utc).replace(tzinfo=None)
 
         elapsed_seconds = (now - last_updated).total_seconds()
         interval = sensor.update_interval_seconds
@@ -566,9 +569,8 @@ class FlowExecutor:
         effective_timeout = max(flow.flow_timeout, calculated_timeout)
         if effective_timeout > flow.flow_timeout:
             logger.info(f"[FlowExecutor] Auto-adjusting timeout: {flow.flow_timeout}s -> {effective_timeout}s (based on {len(flow.steps)} steps)")
-            # Temporarily override for this execution
-            original_timeout = flow.flow_timeout
-            flow.flow_timeout = effective_timeout
+            # Not set on the flow: it is saved after the run, and a value over
+            # the model's limit would make the saved flow invalid
 
         logger.info(f"[FlowExecutor] Starting flow {flow.flow_id} ({flow.name})")
 
@@ -698,9 +700,9 @@ class FlowExecutor:
             for i, step in enumerate(flow.steps):
                 # Timeout check
                 elapsed = time.time() - start_time
-                if elapsed > flow.flow_timeout:
+                if elapsed > effective_timeout:
                     self._set_error_with_hint(
-                        result, f"Flow timeout after {elapsed:.1f}s (limit: {flow.flow_timeout}s)"
+                        result, f"Flow timeout after {elapsed:.1f}s (limit: {effective_timeout}s)"
                     )
                     result.failed_step = i
                     logger.warning(f"  {result.error_message}")
@@ -2277,6 +2279,9 @@ class FlowExecutor:
 
         logger.debug(f"  Capturing {len(sensors_to_capture)}/{len(step.sensor_ids)} sensors (interval-based filtering)")
 
+        # Freshness (#26): ids already handled, so a late error can't relabel them
+        freshness_done = set()
+
         try:
             # 0a. Quick check for NotificationShade/StatusBar - dismiss immediately if present
             current_activity = await self.adb_bridge.get_current_activity(device_id)
@@ -2518,6 +2523,9 @@ class FlowExecutor:
             screenshot_bytes = await self.adb_bridge.capture_screenshot(device_id)
             if not screenshot_bytes:
                 logger.error("  Failed to capture screenshot")
+                await self._record_capture_failures(
+                    device_id, sensors_to_capture, "screenshot_failed"
+                )
                 return False
 
             # Convert to PIL Image for text extraction
@@ -2525,13 +2533,24 @@ class FlowExecutor:
 
             # 2. Get UI elements with FULL info for smart element detection
             # (not bounds_only - we need resource_id, text, class for smart matching)
+            # An age label (#26) counts from the moment of the dump, so for those
+            # sensors a dump cached by an earlier step will not do.
+            has_age_label = any(
+                source_time.uses_label(
+                    self.sensor_manager.get_sensor(device_id, sid)
+                    or self._find_sensor_by_stable_id(device_id, sid)
+                )
+                for sid in sensors_to_capture
+            )
+            snapshot_time = freshness.utcnow()
             ui_elements = await self.adb_bridge.get_ui_elements(
-                device_id, bounds_only=False
+                device_id, force_refresh=has_age_label, bounds_only=False
             )
 
             # 3. Extract each sensor and collect for batch publishing
             # Only process sensors that need updating (filtered by interval above)
             sensor_updates = []  # List of (sensor, value) tuples for batch publishing
+            failed_reads = []  # (sensor, reason) for freshness tracking (#26)
             cached_count = 0
             empty_count = 0  # Element found but extraction yielded nothing usable
             interval_skipped_count = len(step.sensor_ids) - len(sensors_to_capture)
@@ -2541,6 +2560,7 @@ class FlowExecutor:
                     cached_value = self._session_captured_sensors[sensor_id]
                     result.captured_sensors[sensor_id] = cached_value
                     cached_count += 1
+                    freshness_done.add(sensor_id)  # not a new read
                     logger.debug(
                         f"  Sensor {sensor_id}: using cached value '{cached_value}'"
                     )
@@ -2565,18 +2585,25 @@ class FlowExecutor:
                             "height": sensor.source.custom_bounds.height,
                         }
 
-                    match = self.element_finder.find_element(
-                        ui_elements=ui_elements,
-                        resource_id=sensor.source.element_resource_id,
-                        element_text=sensor.source.element_text,
-                        element_class=sensor.source.element_class,
-                        stored_bounds=stored_bounds,
-                    )
+                    anchored = getattr(sensor.source, "anchored", None)
+                    if anchored:
+                        # #27: anchor is rechecked in this same snapshot, and a
+                        # miss or an ambiguous match fails only this sensor.
+                        match = self._anchored_match(ui_elements, anchored)
+                    else:
+                        match = self.element_finder.find_element(
+                            ui_elements=ui_elements,
+                            resource_id=sensor.source.element_resource_id,
+                            element_text=sensor.source.element_text,
+                            element_class=sensor.source.element_class,
+                            stored_bounds=stored_bounds,
+                        )
 
                     if not match.found:
                         logger.warning(
                             f"  Could not locate element for {sensor.friendly_name}: {match.message}"
                         )
+                        failed_reads.append((sensor, freshness.REASON_NOT_FOUND))
                         continue
 
                     # Log detection method for debugging
@@ -2590,8 +2617,11 @@ class FlowExecutor:
 
                     # Extract value from element's text using extraction rule
                     raw_text = match.element.get("text", "") if match.element else ""
+                    if anchored and match.element and not raw_text:
+                        raw_text = anchored_selector.element_text(match.element)
+                    used_fallback = False
                     if raw_text:
-                        value = self.text_extractor.extract(
+                        value, used_fallback = self.text_extractor.extract_outcome(
                             raw_text, sensor.extraction_rule
                         )
                     else:
@@ -2603,6 +2633,7 @@ class FlowExecutor:
                             if sensor.extraction_rule
                             else None
                         )
+                        used_fallback = value is not None
 
                     # Empty/missing extraction is a failed capture, not a value.
                     # Keep last good current_value + last_updated, don't cache,
@@ -2616,6 +2647,18 @@ class FlowExecutor:
                             f"(raw text {raw_text!r}), keeping last value"
                         )
                         empty_count += 1
+                        failed_reads.append((sensor, freshness.REASON_EMPTY))
+                        continue
+
+                    # Tracked sensors (#26): a fallback is a failed read. Keep
+                    # the last good value; publishing it would look like data.
+                    if used_fallback and freshness.is_tracked(sensor):
+                        logger.warning(
+                            f"  Only the fallback was available for "
+                            f"{sensor.friendly_name}, keeping last value"
+                        )
+                        empty_count += 1
+                        failed_reads.append((sensor, freshness.REASON_FALLBACK))
                         continue
 
                     # Store in result and session cache
@@ -2629,7 +2672,7 @@ class FlowExecutor:
 
                     # Check if element moved significantly from stored position
                     if (
-                        match.method != "stored_bounds"
+                        match.method not in ("stored_bounds", "anchored")
                         and stored_bounds
                         and match.bounds
                     ):
@@ -2671,7 +2714,22 @@ class FlowExecutor:
 
                 except Exception as e:
                     logger.error(f"  Failed to extract sensor {sensor_id}: {e}")
+                    failed_reads.append(
+                        (sensor, f"{freshness.REASON_EXTRACTION_ERROR}: {e}")
+                    )
                     # Continue with other sensors (don't fail entire step)
+
+            # Freshness (#26): one clock for this capture. Record before publishing
+            # so the state's attributes carry it. No-op for sensors not opted in.
+            capture_time = freshness.utcnow()
+            for sensor, value in sensor_updates:
+                freshness_done.add(sensor.sensor_id)
+                freshness.record_success(sensor, now=capture_time, value=value)
+                source_time.record_from_label(sensor, ui_elements, snapshot_time)
+            for sensor, reason in failed_reads:
+                freshness_done.add(sensor.sensor_id)
+                if freshness.record_failure(sensor, reason, now=capture_time):
+                    await self._persist_failed_read(sensor)
 
             # 4. Ensure MQTT discovery is published before state (auto-recreates deleted entities)
             if sensor_updates:
@@ -2693,7 +2751,7 @@ class FlowExecutor:
                 # 6. Persist captured sensor values to disk (fixes stale current_value issue)
                 for sensor, value in sensor_updates:
                     sensor.current_value = str(value) if value is not None else None
-                    sensor.last_updated = datetime.now(timezone.utc)
+                    sensor.last_updated = capture_time
                     self.sensor_manager.update_sensor(sensor)
                     logger.debug(f"  Persisted {sensor.friendly_name} = {value}")
 
@@ -2725,7 +2783,61 @@ class FlowExecutor:
 
         except Exception as e:
             logger.error(f"  Sensor capture failed: {e}", exc_info=True)
+            await self._record_capture_failures(
+                device_id,
+                [sid for sid in sensors_to_capture if sid not in freshness_done],
+                f"{freshness.REASON_CAPTURE_ERROR}: {e}",
+            )
             return False
+
+    async def _persist_failed_read(self, sensor) -> None:
+        """Save and publish freshness after a failed read (#26). State is not
+        published, so the last good value stays as it is."""
+        try:
+            self.sensor_manager.update_sensor(sensor)
+        except Exception as e:
+            logger.warning(f"  Could not save failed read for {sensor.sensor_id}: {e}")
+        try:
+            await self.mqtt_manager.publish_attributes(
+                sensor, sensor_attributes(sensor)
+            )
+        except Exception as e:
+            logger.debug(f"  Attribute publish for {sensor.sensor_id}: {e}")
+
+    async def _record_capture_failures(
+        self, device_id: str, sensor_ids, reason: str
+    ) -> None:
+        """Mark opted-in sensors failed when the whole capture failed (#26)."""
+        now = freshness.utcnow()
+        for sensor_id in sensor_ids or []:
+            try:
+                sensor = self.sensor_manager.get_sensor(device_id, sensor_id)
+                if not sensor:
+                    sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
+                if sensor and freshness.record_failure(sensor, reason, now=now):
+                    await self._persist_failed_read(sensor)
+            except Exception as e:
+                logger.debug(f"  Could not record failure for {sensor_id}: {e}")
+
+    @staticmethod
+    def _anchored_match(ui_elements, selector) -> ElementMatch:
+        """Run an anchored selector (#27) and shape it like an ElementMatch."""
+        resolved = anchored_selector.resolve(ui_elements or [], selector)
+        if not resolved.found:
+            return ElementMatch(
+                found=False,
+                method="anchored",
+                confidence=0.0,
+                message=f"anchored selector: {resolved.error}",
+            )
+        return ElementMatch(
+            found=True,
+            element=resolved.element,
+            bounds=resolved.element.get("bounds"),
+            method="anchored",
+            confidence=1.0,
+            message="",
+        )
 
     def _find_sensor_by_stable_id(self, current_device_id: str, sensor_id: str):
         """
@@ -2763,43 +2875,54 @@ class FlowExecutor:
                 "class": "android.widget.TextView"  # optional
             }
         """
-        if not step.validation_element:
+        # validation_elements (#27): several elements, all required, checked
+        # against ONE UI dump. validation_element alone works as before.
+        expected = list(step.validation_elements or [])
+        if step.validation_element:
+            expected.insert(0, step.validation_element)
+        if not expected:
             logger.error("  validate_screen step missing validation_element")
             return False
 
-        logger.debug(f"  Validating screen for element: {step.validation_element}")
+        logger.debug(f"  Validating screen for elements: {expected}")
 
         try:
-            # Get UI elements
+            # One snapshot for every required element
             ui_elements = await self.adb_bridge.get_ui_elements(device_id)
 
-            # Search for matching element
-            expected_text = step.validation_element.get("text")
-            expected_class = step.validation_element.get("class")
+            missing = [
+                spec
+                for spec in expected
+                if not any(self._validation_matches(el, spec) for el in ui_elements)
+            ]
+            if missing:
+                logger.warning(
+                    f"  Screen validation failed: {len(missing)}/{len(expected)} "
+                    f"elements not found: {missing}"
+                )
+                return False
 
-            for element in ui_elements:
-                # Check text match
-                if expected_text:
-                    element_text = element.get("text", "")
-                    if expected_text.lower() not in element_text.lower():
-                        continue
-
-                # Check class match (if specified)
-                if expected_class:
-                    element_class = element.get("class", "")
-                    if expected_class != element_class:
-                        continue
-
-                # Found matching element
-                logger.debug(f"  Screen validation passed: found element")
-                return True
-
-            logger.warning(f"  Screen validation failed: element not found")
-            return False
+            logger.debug(f"  Screen validation passed: found {len(expected)} element(s)")
+            return True
 
         except Exception as e:
             logger.error(f"  Screen validation error: {e}", exc_info=True)
             return False
+
+    @staticmethod
+    def _validation_matches(element: Dict[str, Any], spec: Dict[str, Any]) -> bool:
+        """Text is a case-insensitive substring match (as before); class exact."""
+        expected_text = spec.get("text")
+        expected_class = spec.get("class")
+        if expected_text:
+            element_text = element.get("text", "") or ""
+            if expected_text.lower() not in element_text.lower():
+                return False
+        if expected_class and expected_class != element.get("class", ""):
+            return False
+        # Neither text nor class (e.g. only resource_id): matched before,
+        # keep that so existing flows behave the same.
+        return True
 
     async def _execute_go_home(
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
@@ -2949,6 +3072,9 @@ class FlowExecutor:
 
             return True
 
+        except LoopControlSignal:
+            # break_loop / continue_loop belong to the enclosing loop (#28)
+            raise
         except Exception as e:
             logger.error(f"  Conditional evaluation failed: {e}")
             return False
@@ -3067,6 +3193,9 @@ class FlowExecutor:
 
         try:
             return await handler(device_id, step, result)
+        except LoopControlSignal:
+            # Not a failure: let it reach the nearest enclosing loop (#28)
+            raise
         except Exception as e:
             logger.error(f"  Nested step {step.step_type} failed: {e}")
             return False
@@ -4127,7 +4256,8 @@ class FlowExecutor:
         Supports:
         - Fixed iterations: iterations=5
         - Loop variable: loop_variable="i" sets ${i} to current iteration (0-indexed)
-        - Break/continue via special return values
+        - break_loop / continue_loop anywhere in the body, including inside
+          conditionals. They apply to the nearest enclosing loop.
         """
         iterations = step.iterations or 1
         loop_steps = step.loop_steps or []
@@ -4153,18 +4283,11 @@ class FlowExecutor:
             # Execute nested steps
             for nested_step in loop_steps:
                 try:
+                    # break_loop / continue_loop raise a LoopControlSignal, also
+                    # from inside nested conditionals, caught below.
                     success = await self._execute_single_step(
                         device_id, nested_step, result
                     )
-
-                    # Check for break/continue signals
-                    if nested_step.step_type == FlowStepType.BREAK_LOOP:
-                        logger.debug(f"    Breaking out of loop at iteration {i + 1}")
-                        return True
-
-                    if nested_step.step_type == FlowStepType.CONTINUE_LOOP:
-                        logger.debug(f"    Continuing to next iteration from {i + 1}")
-                        break  # Break inner loop, continue outer
 
                     if not success:
                         if step.retry_on_failure:
@@ -4292,13 +4415,21 @@ class FlowExecutor:
 
 
 # Custom exceptions for loop control flow
-class LoopBreakException(Exception):
+class LoopControlSignal(Exception):
+    """Base for loop control signals. Not an error: nested handlers re-raise it
+    so it reaches the nearest enclosing loop. Outside any loop it surfaces as a
+    failed step."""
+
+
+class LoopBreakException(LoopControlSignal):
     """Signal to break out of current loop"""
 
-    pass
+    def __init__(self):
+        super().__init__("break_loop used outside a loop")
 
 
-class LoopContinueException(Exception):
+class LoopContinueException(LoopControlSignal):
     """Signal to continue to next loop iteration"""
 
-    pass
+    def __init__(self):
+        super().__init__("continue_loop used outside a loop")
