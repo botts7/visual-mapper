@@ -91,7 +91,7 @@ class FlowExecutor:
 
         # Step type to handler mapping
         self.step_handlers = {
-            FlowStepType.LAUNCH_APP: self._execute_launch_app,
+            FlowStepType.LAUNCH_APP: self._execute_guarded_launch_app,
             FlowStepType.WAIT: self._execute_wait,
             FlowStepType.TAP: self._execute_tap,
             FlowStepType.SWIPE: self._execute_swipe,
@@ -810,6 +810,18 @@ class FlowExecutor:
                             execution_log.steps.append(step_log)
                             break
 
+                    # The next steps would act on the wrong screen, so this stops
+                    # the flow without stop_on_error, also from a nested launch.
+                    if result.launch_failed:
+                        logger.warning("  Stopping flow: app launch failed")
+                        step_log.success = step_result.success = False
+                        result.failed_step = i
+                        if not result.error_message:
+                            self._set_error_with_hint(
+                                result, f"Step {i+1} failed: app launch failed"
+                            )
+                        break
+
                     result.executed_steps += 1
 
                     # Track navigation depth for backtrack (count screen-changing taps)
@@ -1376,6 +1388,7 @@ class FlowExecutor:
 
         for attempt in range(max_attempts):
             try:
+                result.launch_failed = False  # A retry gets a fresh start
                 # Phase 8: State validation before step execution
                 # Skip validation for certain steps:
                 # - launch/restart: app just needs to be open
@@ -1526,6 +1539,14 @@ class FlowExecutor:
         except Exception as e:
             logger.error(f"  Failed to extract timestamp text: {e}")
             return None
+
+    async def _execute_guarded_launch_app(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """Launch step that stops the whole flow if it fails (see execute_flow)."""
+        success = await self._execute_launch_app(device_id, step, result)
+        result.launch_failed = not success
+        return success
 
     async def _execute_launch_app(
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
@@ -3186,6 +3207,10 @@ class FlowExecutor:
         Returns:
             True if step succeeded, False otherwise
         """
+        if result.launch_failed:
+            # An earlier nested launch missed its screen: do nothing else
+            return False
+
         handler = self.step_handlers.get(step.step_type)
         if not handler:
             logger.error(f"  Unknown nested step type: {step.step_type}")

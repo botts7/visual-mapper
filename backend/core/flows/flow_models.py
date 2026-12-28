@@ -370,6 +370,8 @@ class FlowExecutionResult(BaseModel):
     )  # Screens learned during Learn Mode execution
     execution_time_ms: int
     timestamp: datetime = Field(default_factory=datetime.now)
+    # Internal: the last launch_app did not reach its screen, so stop the flow
+    launch_failed: bool = Field(False, exclude=True)
 
     # Enhanced tracking (v0.4.0-beta.3.21)
     navigation_failures: List[Dict[str, Any]] = []  # Steps where navigation failed
