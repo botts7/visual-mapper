@@ -1066,7 +1066,10 @@ class SensorCreator {
                 screen_activity: this.screenActivity || null,
                 custom_bounds: this.currentElement.bounds || null,
                 // Anchored selector (#27) has no form fields yet: keep it on edit
-                anchored: (this.editMode && this.editingSensor.source && this.editingSensor.source.anchored) || null
+                anchored: (this.editMode && this.editingSensor.source && this.editingSensor.source.anchored) || null,
+                // Same for matching by content_desc (#27)
+                element_content_desc: (this.editMode && this.editingSensor.source && this.editingSensor.source.element_content_desc) || null,
+                element_content_desc_pattern: (this.editMode && this.editingSensor.source && this.editingSensor.source.element_content_desc_pattern) || null
             },
             extraction_rule: this._buildExtractionRule(),
             update_interval_seconds: parseInt(document.getElementById('updateInterval').value),

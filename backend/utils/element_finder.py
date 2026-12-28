@@ -10,13 +10,16 @@ Detection strategies (in order of reliability):
 1. resource_id match (most stable)
 2. text + class match
 3. text match only
-4. class + approximate bounds match
-5. Fall back to stored bounds
+4. content_desc match (exact or pattern)
+5. class + approximate bounds match
+6. Fall back to stored bounds
 """
 
 import logging
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
+
+from utils import element_matcher
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,7 @@ class SmartElementFinder:
     CONFIDENCE_PATH = 0.95  # Exact hierarchy path match
     CONFIDENCE_TEXT_CLASS = 0.9  # Text + class match
     CONFIDENCE_TEXT_ONLY = 0.7  # Text match only
+    CONFIDENCE_CONTENT_DESC = 0.7  # Accessibility description match
     CONFIDENCE_CLASS_BOUNDS = 0.5  # Class + approximate bounds
     CONFIDENCE_STORED_BOUNDS = 0.3  # Fall back to stored bounds
 
@@ -59,6 +63,8 @@ class SmartElementFinder:
         stored_bounds: Optional[Dict] = None,
         element_path: Optional[str] = None,
         parent_path: Optional[str] = None,
+        content_desc: Optional[str] = None,
+        content_desc_pattern: Optional[str] = None,
     ) -> ElementMatch:
         """
         Find element using multiple strategies.
@@ -69,6 +75,8 @@ class SmartElementFinder:
             element_text: Expected text content
             element_class: Android class (e.g., 'android.widget.TextView')
             stored_bounds: Previously stored bounds {x, y, width, height}
+            content_desc: Whole accessibility description
+            content_desc_pattern: Regex for the whole description
 
         Returns:
             ElementMatch with found element and confidence score
@@ -106,7 +114,19 @@ class SmartElementFinder:
             if match.found:
                 return match
 
-        # Strategy 4: Match by class + approximate bounds
+        # Strategy 4: Match by accessibility description (#27)
+        if content_desc or content_desc_pattern:
+            match = self._find_by_content_desc(
+                ui_elements,
+                {
+                    "content_desc": content_desc,
+                    "content_desc_pattern": content_desc_pattern,
+                },
+            )
+            if match.found:
+                return match
+
+        # Strategy 5: Match by class + approximate bounds
         if element_class and stored_bounds:
             match = self._find_by_class_and_bounds(
                 ui_elements, element_class, stored_bounds
@@ -114,7 +134,7 @@ class SmartElementFinder:
             if match.found:
                 return match
 
-        # Strategy 5: Fall back to stored bounds
+        # Strategy 6: Fall back to stored bounds
         if stored_bounds:
             return ElementMatch(
                 found=True,
@@ -294,6 +314,23 @@ class SmartElementFinder:
             confidence=self.CONFIDENCE_TEXT_ONLY,
             method="text_bounds",
             message=f"Matched text '{text}' using stored bounds",
+        )
+
+    def _find_by_content_desc(
+        self, ui_elements: List[Dict], spec: Dict
+    ) -> ElementMatch:
+        """Find element by description. Several matches count as none, so that the
+        position recorded with the step decides, as it did before (#27)."""
+        elem, reason = element_matcher.find_unique(ui_elements, spec)
+        if elem is None:
+            return ElementMatch(found=False, message=f"content_desc: {reason}")
+        return ElementMatch(
+            found=True,
+            element=elem,
+            bounds=self._extract_bounds(elem),
+            confidence=self.CONFIDENCE_CONTENT_DESC,
+            method="content_desc",
+            message=f"Matched content_desc '{elem.get('content_desc')}'",
         )
 
     def _pick_closest_by_bounds(

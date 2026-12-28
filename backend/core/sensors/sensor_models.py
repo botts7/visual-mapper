@@ -13,6 +13,7 @@ from .freshness import SensorFreshness
 from datetime import datetime
 from enum import Enum
 
+from utils import element_matcher
 from utils.anchored_selector import AnchoredSelector
 
 
@@ -167,6 +168,16 @@ class SensorSource(BaseModel):
     # Read the value inside the container holding an anchor label (#27).
     # When set, it replaces element matching for this sensor.
     anchored: Optional[AnchoredSelector] = None
+    # Find the element by its accessibility description, whole and unique (#27).
+    # When set, these replace the other element matching for this sensor.
+    element_content_desc: Optional[str] = None
+    element_content_desc_pattern: Optional[str] = None  # Regex
+
+    @field_validator("element_content_desc_pattern")
+    @classmethod
+    def validate_content_desc_pattern(cls, v):
+        element_matcher.check_pattern(v)
+        return v
 
     @field_validator("custom_bounds", mode="before")
     @classmethod

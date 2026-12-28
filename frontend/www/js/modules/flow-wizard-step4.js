@@ -11,9 +11,9 @@
  * v0.0.17: Pass start-from-current-screen setting to test flow payload
  */
 
-import { showToast } from './toast.js?v=0.4.14-beta.1';
-import FlowStepManager from './flow-step-manager.js?v=0.4.14-beta.1';
-import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.14-beta.1';
+import { showToast } from './toast.js?v=0.4.14-beta.2';
+import FlowStepManager from './flow-step-manager.js?v=0.4.14-beta.2';
+import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.14-beta.2';
 
 function getApiBase() {
     return window.API_BASE || '/api';
@@ -47,12 +47,13 @@ function buildStepResultsHtml(flowSteps, stepResults, result) {
         // Find the step result for this index
         const stepResult = stepResults.find(sr => sr.step_index === index);
 
-        if (index < executedSteps) {
-            statusIcon = '✓';
-            bgColor = '#f0fdf4';
-        } else if (result.failed_step !== null && result.failed_step !== undefined && index === result.failed_step) {
+        // Failed first: a step that failed without stopping the flow also counts as executed
+        if (stepResult?.success === false || (result.failed_step !== null && result.failed_step !== undefined && index === result.failed_step)) {
             statusIcon = '✗';
             bgColor = '#fef2f2';
+        } else if (index < executedSteps) {
+            statusIcon = '✓';
+            bgColor = '#f0fdf4';
         } else {
             statusIcon = '○';
             bgColor = '#f8fafc';
@@ -539,7 +540,7 @@ export async function testFlow(wizard) {
             stable_device_id: stableDeviceId,
             name: 'Test Flow',
             description: 'Flow test execution',
-            steps: wizard.flowSteps,
+            steps: wizard.getStepsForSaving(),
             update_interval_seconds: 60,
             enabled: false, // Don't enable test flows
             stop_on_error: true,

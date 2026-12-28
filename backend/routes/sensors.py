@@ -409,14 +409,15 @@ async def update_sensor(sensor: SensorDefinition):
         # Keep freshness opt-in and history (#26) when the editor sends a
         # sensor without them.
         carry_over_state(sensor, stored)
-        # The sensor editor rebuilds `source` without `anchored` (#27); keep
-        # the stored selector unless the request sent one (or an explicit null).
-        if (
-            stored
-            and getattr(stored.source, "anchored", None)
-            and "anchored" not in sensor.source.model_fields_set
+        # The sensor editor rebuilds `source` without these selectors (#27); keep
+        # the stored ones unless the request sent them (or an explicit null).
+        for field in (
+            "anchored",
+            "element_content_desc",
+            "element_content_desc_pattern",
         ):
-            sensor.source.anchored = stored.source.anchored
+            if stored and field not in sensor.source.model_fields_set:
+                setattr(sensor.source, field, getattr(stored.source, field, None))
 
         updated_sensor = deps.sensor_manager.update_sensor(sensor)
 
