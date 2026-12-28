@@ -9,7 +9,7 @@
  * - Global initialization
  */
 
-const APP_VERSION = '0.4.13';
+const APP_VERSION = '0.4.14';
 
 // API Base Detection (for Home Assistant ingress)
 function getApiBase() {
