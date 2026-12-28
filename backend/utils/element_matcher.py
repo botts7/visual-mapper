@@ -52,11 +52,16 @@ def content_desc_matches(element: Dict[str, Any], spec: Dict[str, Any]) -> bool:
     return True
 
 
+def identifies(spec: Optional[Dict[str, Any]]) -> bool:
+    """True if the spec says which element is meant, not just what kind."""
+    return any(get(spec, key) for key in _IDENTIFYING)
+
+
 def find_unique(
     ui_elements: Optional[List[Dict[str, Any]]], spec: Dict[str, Any]
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """The one element that matches every key in the spec, or (None, reason)."""
-    if not any(get(spec, key) for key in _IDENTIFYING):
+    if not identifies(spec):
         return None, "nothing to match on"
 
     def fits(element):
@@ -116,7 +121,7 @@ def check_pattern(pattern: Optional[str]) -> None:
 
 
 def check_strict(spec: Optional[Dict[str, Any]]) -> None:
-    if not any(get(spec, key) for key in _IDENTIFYING):
+    if not identifies(spec):
         raise ValueError(
             "a strict tap needs an element with content_desc, "
             "content_desc_pattern, text or resource_id"

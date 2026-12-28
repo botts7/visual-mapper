@@ -13,7 +13,7 @@ import os
 import json
 import hashlib
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from datetime import datetime
 from pathlib import Path
 import heapq
@@ -31,6 +31,14 @@ from ml_components.navigation_models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _names_element(action: TransitionAction) -> bool:
+    return bool(
+        action.element_text
+        or action.element_content_desc
+        or action.element_resource_id
+    )
 
 
 class NavigationManager:
@@ -381,6 +389,9 @@ class NavigationManager:
 
         if existing:
             # Update existing transition
+            if _names_element(action):
+                # Taps learned earlier may lack the element, and can't be replayed
+                existing.action = action
             existing.usage_count += 1
             existing.last_used = datetime.now()
             logger.debug(
@@ -465,7 +476,11 @@ class NavigationManager:
     # =========================================================================
 
     def find_path(
-        self, package: str, from_screen_id: str, to_screen_id: str
+        self,
+        package: str,
+        from_screen_id: str,
+        to_screen_id: str,
+        usable: Optional[Callable[[ScreenTransition], bool]] = None,
     ) -> Optional[NavigationPath]:
         """
         Find the best path from one screen to another
@@ -479,6 +494,7 @@ class NavigationManager:
             package: App package name
             from_screen_id: Starting screen ID
             to_screen_id: Target screen ID
+            usable: Leaves out transitions it returns False for
 
         Returns:
             NavigationPath or None if no path found
@@ -504,6 +520,8 @@ class NavigationManager:
             adjacency[screen_id] = []
 
         for t in graph.transitions:
+            if usable and not usable(t):
+                continue
             if t.source_screen_id in adjacency:
                 # Calculate edge cost (lower is better)
                 cost = self._calculate_transition_cost(t)

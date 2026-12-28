@@ -14,7 +14,7 @@ If any of that fails, StrictTapError ends the step, the steps around it and the
 flow, because the following steps may rely on the screen it should have opened.
 """
 
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
 from utils import element_matcher
 
@@ -39,9 +39,17 @@ def contains_strict_tap(steps: Iterable) -> bool:
 
 
 async def locate(
-    adb_bridge, device_id: str, spec: Optional[Dict[str, Any]]
+    adb_bridge,
+    device_id: str,
+    spec: Optional[Dict[str, Any]],
+    check_screen: Optional[Callable[[List[Dict[str, Any]]], Awaitable[None]]] = None,
 ) -> Tuple[int, int]:
-    """Centre of the element. Raises StrictTapError if there is any doubt."""
+    """
+    Centre of the element. Raises StrictTapError if there is any doubt.
+
+    check_screen gets every UI dump that is used and raises if it shows the
+    wrong screen.
+    """
     previous = None
     for _ in range(MAX_DUMPS):
         try:
@@ -51,6 +59,8 @@ async def locate(
             )
         except Exception as e:
             raise StrictTapError(f"could not read the screen: {e}") from e
+        if check_screen:
+            await check_screen(ui_elements)
 
         element, reason = element_matcher.find_unique(ui_elements, spec)
         if element is None:

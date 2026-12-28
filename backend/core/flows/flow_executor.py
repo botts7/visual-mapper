@@ -28,11 +28,11 @@ from utils.element_finder import SmartElementFinder, ElementMatch
 from utils import anchored_selector, element_matcher, strict_tap
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
+from . import learned_path
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
 from core.navigation_manager import NavigationManager
 from core.sensors import freshness, source_time
 from services.sensor_publish import sensor_attributes
-from ml_components.navigation_models import compute_screen_id, extract_ui_landmarks
 
 logger = logging.getLogger(__name__)
 
@@ -3730,23 +3730,22 @@ class FlowExecutor:
                         logger.info(
                             f"  [StateValidation] Navigating from home to target screen"
                         )
-                        path = self.navigation_manager.find_path(
-                            package, graph.home_screen_id, step.expected_screen_id
+                        path = learned_path.find_path(
+                            self.navigation_manager,
+                            package,
+                            graph.home_screen_id,
+                            step.expected_screen_id,
                         )
-                        if path:
-                            for transition in path.transitions:
-                                success = await self._execute_transition_action(
-                                    device_id, transition
-                                )
-                                if not success:
-                                    logger.warning(
-                                        "  [StateValidation] Navigation from home failed"
-                                    )
-                                    # Continue anyway - maybe close enough
-                                    break
-                                await asyncio.sleep(0.5)
-                            logger.info(
-                                "  [StateValidation] Navigation from home completed"
+                        if path and not await learned_path.replay(
+                            self.adb_bridge,
+                            self.navigation_manager,
+                            device_id,
+                            package,
+                            path,
+                        ):
+                            # The state is validated again after recovery
+                            logger.warning(
+                                "  [StateValidation] Navigation from home failed"
                             )
 
                 return True
@@ -3784,9 +3783,8 @@ class FlowExecutor:
         Strategy:
         1. Identify current screen
         2. Find path in navigation graph
-        3. Execute each transition action
-        4. Verify we reached target screen
-        5. If failed, restart app and try from home
+        3. Follow it, checking every screen and element (see learned_path.py)
+        4. Without a path, restart the app and try from home
 
         Args:
             device_id: Device ID
@@ -3799,34 +3797,22 @@ class FlowExecutor:
         logger.info(f"[Navigation] Navigating to screen {target_screen_id[:8]}...")
 
         try:
-            # Step 1: Identify current screen
-            current_activity = await self.adb_bridge.get_current_activity(
-                device_id, as_dict=True
+            screen = await learned_path.read_screen(
+                self.adb_bridge, device_id, package
             )
-            if not current_activity:
-                logger.warning("[Navigation] Could not get current activity")
-                return False
-
-            # Get UI elements for screen identification
-            ui_elements = await self._get_screen_elements(device_id)
-            landmarks = extract_ui_landmarks(ui_elements)
-            current_screen_id = compute_screen_id(
-                current_activity.get("activity", ""), landmarks
-            )
-
-            # Already on target screen?
-            if current_screen_id == target_screen_id:
+            if screen and screen.screen_id == target_screen_id:
                 logger.info("[Navigation] Already on target screen")
                 return True
 
-            # Step 2: Find path in navigation graph
-            path = self.navigation_manager.find_path(
-                package, current_screen_id, target_screen_id
+            path = screen and learned_path.find_best_path(
+                self.navigation_manager,
+                package,
+                screen,
+                lambda screen_id, _: screen_id == target_screen_id,
             )
-
             if not path:
                 logger.warning(
-                    f"[Navigation] No path found from {current_screen_id[:8]}... to {target_screen_id[:8]}..."
+                    f"[Navigation] No path found to {target_screen_id[:8]}..."
                 )
                 # Try from home screen as fallback
                 return await self._navigate_via_home(
@@ -3834,44 +3820,9 @@ class FlowExecutor:
                 )
 
             logger.info(f"[Navigation] Found path with {path.hop_count} steps")
-
-            # Step 3: Execute each transition
-            for i, transition in enumerate(path.transitions):
-                logger.debug(
-                    f"[Navigation] Executing transition {i+1}/{path.hop_count}"
-                )
-
-                success = await self._execute_transition_action(device_id, transition)
-                if not success:
-                    logger.warning(f"[Navigation] Transition {i+1} failed")
-                    return False
-
-                # Wait for screen transition
-                await asyncio.sleep(0.5)
-
-                # Update transition statistics
-                self.navigation_manager.update_transition_stats(
-                    package, transition.transition_id, success=True, time_ms=500
-                )
-
-            # Step 4: Verify we reached target
-            final_activity = await self.adb_bridge.get_current_activity(
-                device_id, as_dict=True
+            return await learned_path.replay(
+                self.adb_bridge, self.navigation_manager, device_id, package, path
             )
-            final_elements = await self._get_screen_elements(device_id)
-            final_landmarks = extract_ui_landmarks(final_elements)
-            final_screen_id = compute_screen_id(
-                final_activity.get("activity", ""), final_landmarks
-            )
-
-            if final_screen_id == target_screen_id:
-                logger.info("[Navigation] Successfully navigated to target screen")
-                return True
-            else:
-                logger.warning(
-                    f"[Navigation] Ended on wrong screen: {final_screen_id[:8]}... instead of {target_screen_id[:8]}..."
-                )
-                return False
 
         except Exception as e:
             logger.error(f"[Navigation] Navigation failed: {e}", exc_info=True)
@@ -3911,90 +3862,16 @@ class FlowExecutor:
             logger.info("[Navigation] Target is home screen, already there")
             return True
 
-        path = self.navigation_manager.find_path(
-            package, home_screen_id, target_screen_id
+        path = learned_path.find_path(
+            self.navigation_manager, package, home_screen_id, target_screen_id
         )
         if not path:
             logger.warning("[Navigation] No path found from home to target")
             return False
 
-        # Execute path from home
-        for transition in path.transitions:
-            success = await self._execute_transition_action(device_id, transition)
-            if not success:
-                return False
-            await asyncio.sleep(0.5)
-
-        return True
-
-    async def _execute_transition_action(self, device_id: str, transition) -> bool:
-        """
-        Execute a single transition action
-
-        Args:
-            device_id: Device ID
-            transition: ScreenTransition with action details
-
-        Returns:
-            True if action executed successfully
-        """
-        action = transition.action
-
-        try:
-            if action.action_type == "tap":
-                await self.adb_bridge.tap(device_id, action.x, action.y)
-
-            elif action.action_type == "swipe":
-                await self.adb_bridge.swipe(
-                    device_id,
-                    action.start_x,
-                    action.start_y,
-                    action.end_x,
-                    action.end_y,
-                    duration=300,
-                )
-
-            elif action.action_type == "go_back":
-                await self.adb_bridge.keyevent(device_id, 4)  # KEYCODE_BACK
-
-            elif action.action_type == "go_home":
-                await self.adb_bridge.keyevent(device_id, 3)  # KEYCODE_HOME
-
-            elif action.action_type == "keyevent" and action.keycode:
-                await self.adb_bridge.keyevent(device_id, action.keycode)
-
-            else:
-                logger.warning(
-                    f"[Navigation] Unknown action type: {action.action_type}"
-                )
-                return False
-
-            return True
-
-        except Exception as e:
-            logger.error(f"[Navigation] Action execution failed: {e}")
-            return False
-
-    async def _get_screen_elements(self, device_id: str) -> list:
-        """
-        Get UI elements from current screen for identification
-
-        Args:
-            device_id: Device ID
-
-        Returns:
-            List of UI element dicts
-        """
-        try:
-            result = await self.adb_bridge.get_ui_elements(device_id, bounds_only=False)
-            if isinstance(result, dict):
-                return result.get("elements", [])
-            elif isinstance(result, list):
-                return result
-            return []
-        except Exception as e:
-            logger.warning(f"[Navigation] Failed to get screen elements: {e}")
-            return []
+        return await learned_path.replay(
+            self.adb_bridge, self.navigation_manager, device_id, package, path
+        )
 
     # ============================================================================
     # Known Starting Point - Ensures Consistent Flow Execution
@@ -4207,7 +4084,7 @@ class FlowExecutor:
         Navigate from current screen to expected screen using multiple fallback strategies.
 
         Strategies (in order):
-        1. Learned navigation path (screens matched by activity name)
+        1. Learned navigation path, checked at every step (see learned_path.py)
         2. Back button, if the target is the app's home screen
         3. Launch the expected activity directly
 
@@ -4228,50 +4105,35 @@ class FlowExecutor:
             if "/" in expected_activity
             else expected_activity
         )
-        current_name = (
-            current_activity.split("/")[-1]
-            if "/" in current_activity
-            else current_activity
-        )
-
         # Strategy 1: Navigation graph with UI-based screen ID
         logger.debug(f"  [Nav] Strategy 1: Navigation graph lookup")
         try:
-            graph = self.navigation_manager.get_graph(package_name)
-            if graph:
-                # Find target and source screens by activity name
-                target_screen_id = None
-                source_screen_id = None
 
-                for sid, screen in graph.screens.items():
-                    if screen.activity:
-                        if expected_name in screen.activity:
-                            target_screen_id = sid
-                        if current_name in screen.activity:
-                            source_screen_id = sid
+            def is_expected(shown) -> bool:
+                return learned_path.same_activity(
+                    shown.activity, expected_activity, package_name
+                )
 
-                if target_screen_id and source_screen_id:
-                    # Direct path lookup by known screen IDs
-                    path = self.navigation_manager.find_path(
-                        package_name, source_screen_id, target_screen_id
-                    )
-                    if path and path.transitions:
-                        logger.info(
-                            f"  [Nav] Found path with {len(path.transitions)} steps"
-                        )
-                        for transition in path.transitions:
-                            await self._execute_transition_action(device_id, transition)
-                            await asyncio.sleep(0.8)
-
-                        # Verify we reached the target
-                        new_activity = await self.adb_bridge.get_current_activity(
-                            device_id
-                        )
-                        if self._activity_matches(new_activity, expected_activity):
-                            return True
-                        logger.debug(
-                            f"  [Nav] Strategy 1 incomplete: on {new_activity}"
-                        )
+            screen = await learned_path.read_screen(
+                self.adb_bridge, device_id, package_name
+            )
+            path = screen and learned_path.find_best_path(
+                self.navigation_manager,
+                package_name,
+                screen,
+                lambda _, node: is_expected(node),
+            )
+            if path:
+                logger.info(f"  [Nav] Found path with {len(path.transitions)} steps")
+                if await learned_path.replay(
+                    self.adb_bridge,
+                    self.navigation_manager,
+                    device_id,
+                    package_name,
+                    path,
+                    is_expected,
+                ):
+                    return True
         except Exception as e:
             logger.debug(f"  [Nav] Strategy 1 failed: {e}")
 

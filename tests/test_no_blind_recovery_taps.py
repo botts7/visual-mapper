@@ -1,6 +1,7 @@
 """Screen recovery must never tap a guessed position.
 
 In a car app a guessed tap can hit a real control, such as starting the climate.
+Learned taps are covered in test_learned_path.py.
 Uses the real ADBBridge method names, so a call to a missing method fails here.
 """
 
@@ -91,12 +92,12 @@ class Phone:
         return [entry[0] for entry in self.log]
 
 
-def make_executor(mods, phone, graph=None, path=None):
+def make_executor(mods, phone, graph=None):
     executor = object.__new__(mods.executor.FlowExecutor)
     executor.adb_bridge = phone.bridge
     executor.navigation_manager = SimpleNamespace(
         get_graph=lambda package: graph,
-        find_path=lambda package, source, target: path,
+        find_path=lambda *args, **kwargs: None,
     )
     return executor
 
@@ -109,11 +110,6 @@ def make_graph(home="main"):
         },
         home_screen_id=home,
     )
-
-
-def make_path():
-    action = SimpleNamespace(action_type="tap", x=11, y=22)
-    return SimpleNamespace(transitions=[SimpleNamespace(action=action)])
 
 
 def navigate(executor, current=MAIN, expected=STATUS):
@@ -159,14 +155,6 @@ def test_direct_launch_adds_package_and_quotes_the_name(mods):
     phone = Phone(mods)
     navigate(make_executor(mods, phone), expected=".Status$Inner")
     assert phone.shell_commands == [f"am start -n '{PKG}/.Status$Inner'"]
-
-
-def test_learned_path_runs_before_direct_launch(mods):
-    phone = Phone(mods, on_start=STATUS)
-    ex = make_executor(mods, phone, make_graph(), make_path())
-    assert navigate(ex) is True
-    # The only tap is the learned one.
-    assert phone.log == [("tap", 11, 22), ("shell", f"am start -n {STATUS}")]
 
 
 def test_back_reaches_home_screen_without_direct_launch(mods):
