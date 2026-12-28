@@ -47,12 +47,13 @@ function buildStepResultsHtml(flowSteps, stepResults, result) {
         // Find the step result for this index
         const stepResult = stepResults.find(sr => sr.step_index === index);
 
-        if (index < executedSteps) {
-            statusIcon = '✓';
-            bgColor = '#f0fdf4';
-        } else if (result.failed_step !== null && result.failed_step !== undefined && index === result.failed_step) {
+        // Failed first: a step that failed without stopping the flow also counts as executed
+        if (stepResult?.success === false || (result.failed_step !== null && result.failed_step !== undefined && index === result.failed_step)) {
             statusIcon = '✗';
             bgColor = '#fef2f2';
+        } else if (index < executedSteps) {
+            statusIcon = '✓';
+            bgColor = '#f0fdf4';
         } else {
             statusIcon = '○';
             bgColor = '#f8fafc';

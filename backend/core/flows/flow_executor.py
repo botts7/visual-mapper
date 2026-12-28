@@ -793,7 +793,8 @@ class FlowExecutor:
                     if not success:
                         step_log.error = f"Step failed: {step.step_type}"
                         step_result.error_message = f"Step failed: {step.step_type}"
-                        result.failed_step = i
+                        if result.failed_step is None:  # Matches error_message
+                            result.failed_step = i
                         if not result.error_message:
                             self._set_error_with_hint(
                                 result, f"Step {i+1} failed: {step.step_type}"
@@ -815,7 +816,8 @@ class FlowExecutor:
                     if result.launch_failed:
                         logger.warning("  Stopping flow: app launch failed")
                         step_log.success = step_result.success = False
-                        result.failed_step = i
+                        if result.failed_step is None:
+                            result.failed_step = i
                         if not result.error_message:
                             self._set_error_with_hint(
                                 result, f"Step {i+1} failed: app launch failed"
@@ -914,8 +916,11 @@ class FlowExecutor:
                     step_log.duration_ms = int((time.time() - step_start) * 1000)
                     execution_log.steps.append(step_log)
 
-            # Mark success if all steps executed
-            result.success = result.executed_steps == len(flow.steps)
+            # A step that failed without stopping the flow counts as executed, but
+            # the flow is then only a partial success
+            ran_to_end = result.executed_steps == len(flow.steps)
+            result.success = ran_to_end and result.failed_step is None
+            result.partial_success = ran_to_end and not result.success
 
             # Update flow metadata
             flow.last_executed = datetime.now(timezone.utc)
@@ -928,7 +933,15 @@ class FlowExecutor:
                 logger.info(
                     f"[FlowExecutor] Flow {flow.flow_id} completed successfully"
                 )
+            else:
+                flow.failure_count += 1
+                flow.last_success = False
+                flow.last_error = result.error_message
+                logger.error(
+                    f"[FlowExecutor] Flow {flow.flow_id} failed: {result.error_message}"
+                )
 
+            if ran_to_end:
                 # Backtrack: Navigate back to starting screen for faster next run
                 if flow.backtrack_after and navigation_depth > 0:
                     logger.info(
@@ -961,13 +974,6 @@ class FlowExecutor:
                         logger.warning(f"  [Backtrack] Failed to navigate back: {e}")
                 elif flow.backtrack_after:
                     logger.debug(f"  [Backtrack] No navigation to backtrack (depth=0)")
-            else:
-                flow.failure_count += 1
-                flow.last_success = False
-                flow.last_error = result.error_message
-                logger.error(
-                    f"[FlowExecutor] Flow {flow.flow_id} failed: {result.error_message}"
-                )
 
             # Save updated flow state
             self.flow_manager.update_flow(flow)
@@ -980,8 +986,8 @@ class FlowExecutor:
             )
 
         finally:
-            # Auto-sleep screen ONLY if flow was successful (don't sleep if failed - user might be using it!)
-            if flow.auto_sleep_after and result.success:
+            # Auto-sleep screen ONLY if the flow ran to the end (don't sleep if it stopped - user might be using it!)
+            if flow.auto_sleep_after and (result.success or result.partial_success):
                 # Check if wizard is active on this device - skip sleep if so
                 # NOTE: Device may have multiple IDs (USB serial vs WiFi IP) - check all
                 try:
@@ -2283,7 +2289,8 @@ class FlowExecutor:
 
             needs_update, seconds_until = self._sensor_needs_update(sensor, device_id)
 
-            if needs_update:
+            # Consolidated runs pass the flow here, which has no force_execute
+            if needs_update or getattr(result, "force_execute", False):
                 sensors_to_capture.append(sensor_id)
             else:
                 sensors_skipped.append((sensor_id, sensor.friendly_name if sensor else sensor_id, seconds_until))
@@ -3121,8 +3128,10 @@ class FlowExecutor:
                 for elem in ui_elements:
                     if key == "text" and elem.get("text") == value:
                         return True
-                    elif key == "resource-id" and elem.get("resource-id") == value:
-                        return True
+                    elif key == "resource-id" and value:
+                        resource_id = elem.get("resource_id") or ""
+                        if value in (resource_id, resource_id.split(":id/")[-1]):
+                            return True
                     elif key == "class" and elem.get("class") == value:
                         return True
                 return False
