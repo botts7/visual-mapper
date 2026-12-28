@@ -4184,10 +4184,12 @@ class FlowExecutor:
         Navigate from current screen to expected screen using multiple fallback strategies.
 
         Strategies (in order):
-        1. Navigation graph path (if UI dump works)
-        2. Activity-based path lookup (match by activity name)
-        3. Common patterns (bottom nav, back button)
-        4. Force restart with specific activity intent
+        1. Learned navigation path (screens matched by activity name)
+        2. Back button, if the target is the app's home screen
+        3. Launch the expected activity directly
+
+        Never tap a guessed position here. In a car app it can hit a real
+        control, such as starting the climate.
 
         Args:
             device_id: Device ID
@@ -4294,32 +4296,8 @@ class FlowExecutor:
         except Exception as e:
             logger.debug(f"  [Nav] Strategy 2 failed: {e}")
 
-        # Strategy 3: Try common bottom navigation pattern (first tab = home)
-        logger.debug(f"  [Nav] Strategy 3: Bottom navigation tap")
-        try:
-            # Get screen dimensions
-            screen_info = await self.adb_bridge.get_screen_info(device_id)
-            if screen_info:
-                width = screen_info.get("width", 1080)
-                height = screen_info.get("height", 2400)
-
-                # Tap first bottom nav item (typically Home)
-                # Bottom nav is usually in last 10% of screen height, first item at ~10% width
-                tap_x = int(width * 0.1)
-                tap_y = int(height * 0.95)
-
-                logger.info(f"  [Nav] Tapping bottom nav at ({tap_x}, {tap_y})")
-                await self.adb_bridge.tap(device_id, tap_x, tap_y)
-                await asyncio.sleep(1.0)
-
-                new_activity = await self.adb_bridge.get_current_activity(device_id)
-                if self._activity_matches(new_activity, expected_activity):
-                    return True
-        except Exception as e:
-            logger.debug(f"  [Nav] Strategy 3 failed: {e}")
-
-        # Strategy 4: Force restart with specific activity intent
-        logger.debug(f"  [Nav] Strategy 4: Launch specific activity")
+        # Strategy 3: Launch the expected activity directly
+        logger.debug(f"  [Nav] Strategy 3: Launch specific activity")
         try:
             # Build activity intent command
             full_activity = expected_activity
@@ -4327,9 +4305,7 @@ class FlowExecutor:
                 full_activity = f"{package_name}/{expected_activity}"
 
             # Try starting specific activity
-            result = await self.adb_bridge.execute_command(
-                device_id, f"am start -n {full_activity}"
-            )
+            await self.adb_bridge.start_activity(device_id, full_activity)
 
             await asyncio.sleep(1.5)
 
@@ -4337,7 +4313,7 @@ class FlowExecutor:
             if self._activity_matches(new_activity, expected_activity):
                 return True
         except Exception as e:
-            logger.debug(f"  [Nav] Strategy 4 failed: {e}")
+            logger.debug(f"  [Nav] Strategy 3 failed: {e}")
 
         # All strategies failed
         logger.warning(f"  [Nav] All navigation strategies failed")
