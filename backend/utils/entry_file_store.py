@@ -51,7 +51,7 @@ class EntryFileContent:
     original: bytes = b""
 
 
-def _describe_validation_error(error: ValidationError) -> str:
+def describe_validation_error(error: ValidationError) -> str:
     """One line naming each bad field, the reason and the value found"""
     problems = []
     for item in error.errors():
@@ -201,7 +201,7 @@ class EntryFileStore:
         try:
             document = self._new_document(data)
         except ValidationError as e:
-            raise ValueError(_describe_validation_error(e)) from e
+            raise ValueError(describe_validation_error(e)) from e
 
         loaded = EntryFileContent(document, original=content)
         entries = self._entries(document)
@@ -215,7 +215,7 @@ class EntryFileStore:
                 entries.append(self.entry_model.model_validate(raw))
                 loaded.valid_ids.add(entry_id)
             except ValidationError as e:
-                problem = _describe_validation_error(e)
+                problem = describe_validation_error(e)
                 loaded.invalid.append(InvalidEntry(index, raw, problem, entry_id))
         return loaded
 
