@@ -496,7 +496,7 @@ def test_flow_with_a_strict_tap_skips_no_steps(vm, is_strict):
     F = vm.models.FlowStep
     ex = new_executor(vm, climate())
     ex.sensor_manager = Mock()
-    ex._sensor_needs_update = Mock(return_value=(False, ""))
+    ex._sensor_needs_update = Mock(return_value=(False, 300))
     tap = strict(vm) if is_strict else F(step_type="tap", x=1, y=1)
     flow = new_flow(vm, [F(step_type="tap", x=1, y=1), tap, F(step_type="capture_sensors", sensor_ids=["t"])])
     assert ex._analyze_skippable_steps(flow) == (set() if is_strict else {0, 1, 2})

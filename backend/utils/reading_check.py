@@ -54,13 +54,13 @@ def find_comparisons(steps: Optional[Iterable]) -> Iterator:
             yield from find_comparisons(getattr(step, name, None))
 
 
-def _captured_ids(steps: Optional[Iterable]) -> Set[str]:
+def captured_ids(steps: Optional[Iterable]) -> Set[str]:
     ids: Set[str] = set()
     for step in steps or []:
         if step.step_type == "capture_sensors":
             ids.update(step.sensor_ids or [])
         for name in ("true_steps", "false_steps", "loop_steps"):
-            ids |= _captured_ids(getattr(step, name, None))
+            ids |= captured_ids(getattr(step, name, None))
     return ids
 
 
@@ -164,7 +164,7 @@ class ReadingCheck:
     @classmethod
     def for_steps(cls, steps) -> Optional["ReadingCheck"]:
         found = list(find_comparisons(steps))
-        return cls(found, captured_ids=_captured_ids(steps)) if found else None
+        return cls(found, captured_ids=captured_ids(steps)) if found else None
 
     def involves(self, sensor_id: str) -> bool:
         """These are read in every run, whatever their own update interval is."""

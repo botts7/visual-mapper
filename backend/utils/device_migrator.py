@@ -135,6 +135,13 @@ class DeviceMigrator:
                         new_device_id.replace(":", "_").replace(".", "_"),
                     )
                     sensor["sensor_id"] = new_sensor_id
+                    if sensor.get("source_time_sensor"):  # Age label link (#26)
+                        sensor["source_time_sensor"] = sensor[
+                            "source_time_sensor"
+                        ].replace(
+                            old_device_id.replace(":", "_").replace(".", "_"),
+                            new_device_id.replace(":", "_").replace(".", "_"),
+                        )
                     sensor["device_id"] = new_device_id
                     counts["sensors"] += 1
 

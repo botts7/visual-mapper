@@ -1942,6 +1942,7 @@ class ADBBridge:
                             "focused": node.get("focused") == "true",
                             # Added for height estimation
                             "content_desc": node.get("content-desc", ""),
+                            "package": node.get("package", ""),
                             "scrollable": node.get("scrollable") == "true",
                             "path": path_str,
                             "parent_path": parent_path,

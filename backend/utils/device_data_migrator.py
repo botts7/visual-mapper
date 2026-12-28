@@ -147,6 +147,15 @@ class DeviceDataMigrator:
                         f"  sensor[{i}].sensor_id: {old_sensor_id} -> {new_sensor_id}"
                     )
 
+                old_link = sensor.get("source_time_sensor")  # Age label link (#26)
+                if old_link:
+                    new_link = self._update_sensor_id(old_link, mappings, new_stable_id)
+                    if new_link != old_link:
+                        sensor["source_time_sensor"] = new_link
+                        changes.append(
+                            f"  sensor[{i}].source_time_sensor: {old_link} -> {new_link}"
+                        )
+
                 # Update device_id to use connection format but keep it for backwards compat
                 # Actually, we should keep device_id as connection_id for ADB operations
 

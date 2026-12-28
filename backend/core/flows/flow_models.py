@@ -445,6 +445,8 @@ class FlowExecutionResult(BaseModel):
     )  # Screens learned during Learn Mode execution
     execution_time_ms: int
     timestamp: datetime = Field(default_factory=datetime.now)
+    # Internal (#26): age labels read in this run
+    age_labels: Optional[Any] = Field(None, exclude=True)
     # Internal (#27): readings held back until others agree
     reading_check: Optional[Any] = Field(None, exclude=True)
     # Internal (#27): inside reread_steps, where the app must not be restarted

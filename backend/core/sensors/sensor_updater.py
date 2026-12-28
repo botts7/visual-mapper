@@ -13,7 +13,7 @@ from .sensor_manager import SensorManager
 from .text_extractor import TextExtractor
 from core.mqtt.mqtt_manager import MQTTManager
 from services.sensor_publish import sensor_attributes
-from . import freshness, source_time
+from . import age_labels, freshness, source_time
 from utils import anchored_selector, element_matcher
 
 logger = logging.getLogger(__name__)
@@ -433,6 +433,8 @@ class SensorUpdater:
             source_time.record_from_label(
                 sensor, ui_elements, snapshot_time or capture_time
             )
+            if age_labels.uses_link(sensor):  # Only known within a flow run
+                freshness.record_source(sensor, None, None)
             attributes = {
                 "last_updated": datetime.now().isoformat(),
                 "source_element": sensor.source.element_resource_id,

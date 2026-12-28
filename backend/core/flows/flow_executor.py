@@ -33,7 +33,7 @@ from . import learned_path
 from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
 from core.navigation_manager import NavigationManager
 from ml_components.navigation_models import TransitionAction
-from core.sensors import freshness, source_time
+from core.sensors import age_labels, freshness, source_time
 from services.sensor_publish import sensor_attributes
 
 logger = logging.getLogger(__name__)
@@ -173,6 +173,7 @@ class FlowExecutor:
             # Only readings from the same run can be compared (#27)
             return skippable_steps
         device_id = flow.device_id
+        needed_labels = self._needed_age_labels(device_id, flow.steps)
 
         # Navigation step types that can be skipped if their target capture is skippable
         nav_step_types = {"tap", "swipe", "wait"}
@@ -193,7 +194,7 @@ class FlowExecutor:
                     sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
 
                 needs_update, _ = self._sensor_needs_update(sensor, device_id)
-                if needs_update:
+                if needs_update or sensor_id in needed_labels:
                     all_skippable = False
                     break
 
@@ -237,11 +238,16 @@ class FlowExecutor:
         The returned value is the MINIMUM recommended timeout.
         If flow.flow_timeout is higher, we use the configured value.
         """
+        return self._estimate_run_seconds(flow.steps)
+
+    @staticmethod
+    def _estimate_run_seconds(steps) -> int:
+        """See _calculate_dynamic_timeout()."""
         base_timeout = 30
         nav_time = 0
         capture_time = 0
 
-        for step in flow.steps:
+        for step in steps:
             step_type = step.step_type
             if step_type in {"tap", "swipe", "wait", "go_back", "go_home"}:
                 nav_time += 2
@@ -439,6 +445,30 @@ class FlowExecutor:
             "reason": "unlock_failed"
         }
 
+    def _needed_age_labels(self, device_id: str, steps, check=None) -> set:
+        """
+        Sensors to read because one that is due links to their age label (#26).
+
+        A sensor that becomes due while the flow runs counts too. It is read when
+        its page comes up, and by then the label may be gone.
+        """
+        needed = set()
+        run_seconds = self._estimate_run_seconds(steps)
+        for sensor_id in reading_check.captured_ids(steps):
+            try:
+                sensor = self.sensor_manager.get_sensor(
+                    device_id, sensor_id
+                ) or self._find_sensor_by_stable_id(device_id, sensor_id)
+            except Exception as e:  # The capture step reports it
+                logger.debug(f"  Could not look up sensor {sensor_id}: {e}")
+                continue
+            if age_labels.uses_link(sensor) and (
+                self._sensor_needs_update(sensor, device_id)[1] <= run_seconds
+                or (check and check.involves(sensor_id))
+            ):
+                needed.add(sensor.source_time_sensor)
+        return needed
+
     def _sensor_needs_update(self, sensor, device_id: str) -> tuple[bool, float]:
         """
         Check if a sensor needs to be updated based on its individual update_interval_seconds.
@@ -532,6 +562,9 @@ class FlowExecutor:
             force_execute=force_execute,
         )
         result.reading_check = reading_check.ReadingCheck.for_steps(flow.steps)
+        result.age_labels = age_labels.AgeLabels(
+            self._needed_age_labels(flow.device_id, flow.steps, result.reading_check)
+        )
 
         # Track learned screens if learn_mode is enabled
         learned_screens = []
@@ -1215,6 +1248,9 @@ class FlowExecutor:
 
             # Values from an earlier run must not be reused
             self._session_captured_sensors = {}
+            result.age_labels = age_labels.AgeLabels(
+                self._needed_age_labels(device_id, consolidated_steps)
+            )
             stop_on_error = any(flow.stop_on_error for flow in group.flows)
 
             for i, step in enumerate(consolidated_steps):
@@ -2431,6 +2467,8 @@ class FlowExecutor:
         # Check which sensors actually need updating based on their individual intervals
         sensors_to_capture = []
         sensors_skipped = []
+        if getattr(result, "age_labels", None) is None:  # Not part of a flow run
+            result.age_labels = age_labels.AgeLabels()
 
         for sensor_id in step.sensor_ids:
             sensor = self.sensor_manager.get_sensor(device_id, sensor_id)
@@ -2441,6 +2479,8 @@ class FlowExecutor:
             needs_update, seconds_until = self._sensor_needs_update(sensor, device_id)
             check = getattr(result, "reading_check", None)
             if check and check.involves(sensor_id):
+                needs_update = True
+            if sensor_id in result.age_labels.needed:
                 needs_update = True
 
             if needs_update or result.force_execute:
@@ -2720,12 +2760,14 @@ class FlowExecutor:
             # (not bounds_only - we need resource_id, text, class for smart matching)
             # An age label (#26) counts from the moment of the dump, so for those
             # sensors a dump cached by an earlier step will not do.
+            # For a linked sensor the value must not be older than the label.
             has_age_label = any(
-                source_time.uses_label(
+                source_time.uses_label(sensor) or age_labels.uses_link(sensor)
+                for sensor in (
                     self.sensor_manager.get_sensor(device_id, sid)
                     or self._find_sensor_by_stable_id(device_id, sid)
+                    for sid in sensors_to_capture
                 )
-                for sid in sensors_to_capture
             )
             # A cached dump can also be a fast one without content_desc (#27)
             needs_descriptions = any(
@@ -2940,12 +2982,13 @@ class FlowExecutor:
                     await self._reject_readings([reading], reason, result)
             for sensor, reason in failed_reads:
                 freshness_done.add(sensor.sensor_id)
+                result.age_labels.forget(sensor.sensor_id)
                 if check:
                     check.note_failure(sensor.sensor_id)
                 if freshness.record_failure(sensor, reason, now=capture_time):
                     await self._persist_failed_read(sensor)
 
-            await self._publish_readings(readings)
+            await self._publish_readings(readings, result)
 
             # Log capture results
             fresh_count = len(sensor_updates)
@@ -2983,11 +3026,14 @@ class FlowExecutor:
             )
             return False
 
-    async def _publish_readings(self, readings) -> None:
+    async def _publish_readings(self, readings, result) -> None:
         """Record, publish and save what was read (freshness goes out with it)."""
         for r in readings:
             freshness.record_success(r.sensor, now=r.capture_time, value=r.value)
             source_time.record_from_label(r.sensor, r.ui_elements, r.snapshot_time)
+            result.age_labels.note(r.sensor, r.ui_elements, r.snapshot_time)
+        for r in readings:  # After all labels, whatever the order of the sensors
+            result.age_labels.record(r.sensor, r.ui_elements, r.snapshot_time)
 
         # Ensure MQTT discovery is published before state (auto-recreates deleted entities)
         for r in readings:
@@ -3095,7 +3141,7 @@ class FlowExecutor:
         if reason:
             result.error_message = result.error_message or message
             return False
-        await self._publish_readings(self._with_current_sensors(held))
+        await self._publish_readings(self._with_current_sensors(held), result)
         return True
 
     async def _read_again(
@@ -3145,6 +3191,7 @@ class FlowExecutor:
         now = freshness.utcnow()
         check = getattr(result, "reading_check", None)
         for sensor_id in sensor_ids or []:
+            result.age_labels.forget(sensor_id)
             if check:
                 check.note_failure(sensor_id)
             try:

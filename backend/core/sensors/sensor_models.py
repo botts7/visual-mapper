@@ -7,7 +7,7 @@ Pydantic models for sensor definitions and text extraction.
 
 import re
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .freshness import SensorFreshness
 from datetime import datetime
@@ -321,7 +321,28 @@ class SensorDefinition(BaseModel):
         None,
         description="Regex for the app's age label (whole text), fills source_time",
     )
+    source_time_sensor: Optional[str] = Field(
+        None,
+        description="Sensor whose age label, read earlier in the same flow run, "
+        "also counts for this one. Instead of source_time_pattern",
+    )
     freshness: Optional[SensorFreshness] = None
+
+    @field_validator("source_time_sensor")
+    @classmethod
+    def clean_source_time_sensor(cls, v):
+        return (v or "").strip() or None
+
+    @model_validator(mode="after")
+    def check_source_time_sensor(self):
+        if self.source_time_sensor:
+            if self.source_time_pattern:
+                raise ValueError(
+                    "use source_time_pattern or source_time_sensor, not both"
+                )
+            if self.source_time_sensor == self.sensor_id:
+                raise ValueError("source_time_sensor must be another sensor")
+        return self
 
     @field_validator("source_time_pattern")
     @classmethod
