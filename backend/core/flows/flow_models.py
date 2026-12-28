@@ -4,8 +4,10 @@ Advanced sensor collection flows for efficient multi-sensor capture
 """
 
 from typing import Optional, List, Dict, Any, Literal, Tuple
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import datetime
+
+from utils import element_matcher
 
 
 class FlowStepType(str):
@@ -57,7 +59,13 @@ class FlowStep(BaseModel):
     y: Optional[int] = Field(None, description="Y coordinate for tap")
     element: Optional[Dict[str, Any]] = Field(
         None,
-        description="Element metadata for tap actions (text, resource_id, class, bounds)",
+        description="Element metadata for tap actions (text, content_desc, "
+        "content_desc_pattern, resource_id, class, bounds)",
+    )
+    strict: bool = Field(
+        False,
+        description="Tap only if exactly one element matches, checked again right "
+        "before the tap, and never fall back to coordinates (#27)",
     )
 
     # Swipe
@@ -189,6 +197,22 @@ class FlowStep(BaseModel):
     refresh_retry_delay: int = Field(
         2000, ge=500, le=10000, description="Delay in ms between refresh retries"
     )
+
+    @model_validator(mode="after")
+    def _check_element_matching(self):
+        """Refuse a bad pattern or strict tap when saving, not in the car (#27)."""
+        if self.strict:
+            element_matcher.check_strict(self.element)
+        for spec in (
+            self.element,
+            self.validation_element,
+            *(self.validation_elements or []),
+            element_matcher.condition_spec(self.condition),
+        ):
+            element_matcher.check_pattern(
+                element_matcher.get(spec, "content_desc_pattern")
+            )
+        return self
 
 
 class SensorCollectionFlow(BaseModel):
@@ -363,6 +387,8 @@ class FlowExecutionResult(BaseModel):
     error_message: Optional[str] = None
     error_hint: Optional[str] = None  # User-friendly troubleshooting hint
     captured_sensors: Dict[str, Any] = {}  # sensor_id -> value
+    # Internal (#27): a step that sent a strict tap must not be retried
+    strict_taps_sent: int = Field(0, exclude=True)
     captured_screenshots: List[Dict[str, Any]] = []  # Screenshots captured during flow
     step_results: List[StepResult] = []  # Per-step results with values
     learned_screens: List[Dict[str, Any]] = (

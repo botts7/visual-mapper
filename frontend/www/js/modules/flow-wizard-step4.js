@@ -539,7 +539,7 @@ export async function testFlow(wizard) {
             stable_device_id: stableDeviceId,
             name: 'Test Flow',
             description: 'Flow test execution',
-            steps: wizard.flowSteps,
+            steps: wizard.getStepsForSaving(),
             update_interval_seconds: 60,
             enabled: false, // Don't enable test flows
             stop_on_error: true,

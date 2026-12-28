@@ -14,7 +14,7 @@ from .text_extractor import TextExtractor
 from core.mqtt.mqtt_manager import MQTTManager
 from services.sensor_publish import sensor_attributes
 from . import freshness, source_time
-from utils import anchored_selector
+from utils import anchored_selector, element_matcher
 
 logger = logging.getLogger(__name__)
 
@@ -270,13 +270,18 @@ class SensorUpdater:
                 # Extract UI elements (bounds_only=True for 30-40% faster parsing).
                 # An age label (#26) can be a content_desc, which needs the full dump.
                 # It counts from the moment of the dump, so not a cached one either.
-                has_age_label = any(source_time.uses_label(s) for s in enabled_sensors)
+                # The same goes for sensors found by content_desc (#27).
+                needs_full_dump = any(
+                    source_time.uses_label(s)
+                    or element_matcher.sensor_uses_content_desc(s)
+                    for s in enabled_sensors
+                )
                 try:
                     snapshot_time = freshness.utcnow()
                     ui_elements = await self.adb_bridge.get_ui_elements(
                         device_id,
-                        force_refresh=has_age_label,
-                        bounds_only=not has_age_label,
+                        force_refresh=needs_full_dump,
+                        bounds_only=not needs_full_dump,
                     )
                     logger.debug(
                         f"[SensorUpdater] {device_id}: Extracted {len(ui_elements)} UI elements (fast mode)"
@@ -329,6 +334,7 @@ class SensorUpdater:
             if sensor.source.source_type == "element":
                 # Extract text from element
                 anchored = getattr(sensor.source, "anchored", None)
+                desc_spec = element_matcher.source_spec(sensor.source)
                 if anchored:
                     # #27: never fall back to a resource_id guess
                     resolved = anchored_selector.resolve(ui_elements or [], anchored)
@@ -340,6 +346,18 @@ class SensorUpdater:
                     if not resolved.found:
                         logger.debug(
                             f"[SensorUpdater] Anchored selector for {sensor.sensor_id}: {resolved.error}"
+                        )
+                elif desc_spec:
+                    # #27: one match or none, no resource_id guess either
+                    found, reason = element_matcher.find_unique(ui_elements, desc_spec)
+                    element = (
+                        {**found, "text": anchored_selector.element_text(found)}
+                        if found
+                        else None
+                    )
+                    if reason:
+                        logger.debug(
+                            f"[SensorUpdater] content_desc for {sensor.sensor_id}: {reason}"
                         )
                 else:
                     element = next(

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from .flow_models import SensorCollectionFlow
 from .flow_consolidation import FlowConsolidator, ConsolidationGroup
 from services.device_identity import get_device_identity_resolver
+from utils.strict_tap import contains_strict_tap
 from services.feature_manager import get_feature_manager
 
 logger = logging.getLogger(__name__)
@@ -212,6 +213,12 @@ class ExecutionRouter:
             ExecutionResult with success status and data
         """
         execution_method = getattr(flow, "execution_method", "server")
+        if execution_method != "server" and contains_strict_tap(flow.steps):
+            # The companion app may not know strict taps (#27) and tap anyway
+            logger.info(
+                f"[ExecutionRouter] Flow {flow.flow_id} has a strict tap, using server"
+            )
+            execution_method = "server"
 
         logger.info(
             f"[ExecutionRouter] Routing flow {flow.flow_id} via {execution_method}"
@@ -650,9 +657,15 @@ class FlowScheduler:
         # ============================================
         # FLOW CONSOLIDATION (Beta)
         # Check if this flow can be consolidated with pending flows
-        # Skip consolidation for on-demand flows (priority < 5)
+        # Skip consolidation for on-demand flows (priority < 5) and for flows
+        # with a strict tap (#27): merging could drop, repeat or reorder it
         # ============================================
-        if self._consolidation_enabled and reason == "periodic" and priority >= 5:
+        if (
+            self._consolidation_enabled
+            and reason == "periodic"
+            and priority >= 5
+            and not contains_strict_tap(flow.steps)
+        ):
             should_consolidate, group = self._try_consolidation(device_id, queued)
             if should_consolidate and group:
                 # Execute consolidated group immediately
