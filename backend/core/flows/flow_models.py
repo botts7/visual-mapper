@@ -84,6 +84,10 @@ class FlowStep(BaseModel):
     validation_element: Optional[Dict[str, Any]] = Field(
         None, description="Element to verify presence"
     )
+    validation_elements: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="Several elements that must ALL be present in the same UI dump",
+    )
 
     # Conditional
     condition: Optional[str] = Field(

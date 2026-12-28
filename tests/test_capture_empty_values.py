@@ -92,7 +92,9 @@ def run_capture(flows, sensors, texts, extracted):
         update_sensor=Mock(),
     )
     executor.element_finder = SimpleNamespace(find_element=find_element)
-    executor.text_extractor = SimpleNamespace(extract=Mock(side_effect=extract))
+    executor.text_extractor = SimpleNamespace(
+        extract_outcome=lambda text, rule: (extract(text, rule), False)
+    )
     executor.mqtt_manager = SimpleNamespace(
         publish_discovery=AsyncMock(),
         publish_state_batch=AsyncMock(

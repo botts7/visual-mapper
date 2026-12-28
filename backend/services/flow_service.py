@@ -198,6 +198,7 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "expected_activity",
             "expected_ui_elements",
             "validation_element",
+            "validation_elements",
             "state_match_threshold",
             "recovery_action",
             "ui_elements_required",
@@ -216,6 +217,11 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "validation_element": {
                 "type": "object",
                 "description": "Single element to verify presence",
+            },
+            "validation_elements": {
+                "type": "array",
+                "items": "object",
+                "description": "Several elements (text, class) that must all be present in the same UI dump",
             },
             "state_match_threshold": {
                 "type": "number",

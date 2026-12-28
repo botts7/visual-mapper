@@ -7,11 +7,19 @@ Extracts and parses text from UI elements using various methods.
 
 import re
 import logging
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, NamedTuple
 
 from .sensor_models import TextExtractionRule, ExtractionMethod
 
 logger = logging.getLogger(__name__)
+
+
+class ExtractionOutcome(NamedTuple):
+    """used_fallback tells a configured fallback apart from the same value
+    actually being on screen (a real "0" with fallback "0")."""
+
+    value: Optional[str]
+    used_fallback: bool
 
 
 class TextExtractor:
@@ -26,16 +34,31 @@ class TextExtractor:
             rule: Extraction rule
 
         Returns:
-            Extracted text or None if extraction failed
+            Extracted text, the rule's fallback, or None if extraction failed
         """
+        return self.extract_outcome(text, rule).value
+
+    def extract_outcome(
+        self, text: Optional[str], rule: TextExtractionRule
+    ) -> ExtractionOutcome:
+        """Like extract(), but also says whether the value is the fallback."""
+        value = self._extract_value(text, rule)
+        if value:
+            return ExtractionOutcome(value, False)
+        return ExtractionOutcome(rule.fallback_value, rule.fallback_value is not None)
+
+    def _extract_value(
+        self, text: Optional[str], rule: TextExtractionRule
+    ) -> Optional[str]:
+        """Extract without applying the fallback; empty or None means failed."""
         if not text:
             logger.warning("[TextExtractor] Empty source text")
-            return rule.fallback_value
+            return None
 
         try:
             # If pipeline is defined, use multi-step extraction
             if rule.pipeline:
-                return self._extract_pipeline(text, rule.pipeline, rule.fallback_value)
+                return self._extract_pipeline(text, rule.pipeline)
 
             # Otherwise, use single-step extraction
             # Apply extraction method
@@ -57,7 +80,7 @@ class TextExtractor:
                 logger.error(
                     f"[TextExtractor] Unknown extraction method: {rule.method}"
                 )
-                return rule.fallback_value
+                return None
 
             # Post-processing
             if result and rule.extract_numeric:
@@ -66,14 +89,14 @@ class TextExtractor:
             if result and rule.remove_unit:
                 result = self._remove_unit(result)
 
-            return result if result else rule.fallback_value
+            return result
 
         except Exception as e:
             logger.error(f"[TextExtractor] Extraction failed: {e}")
-            return rule.fallback_value
+            return None
 
     def _extract_pipeline(
-        self, text: str, pipeline: List[Dict[str, Any]], fallback: Optional[str]
+        self, text: str, pipeline: List[Dict[str, Any]]
     ) -> Optional[str]:
         """
         Execute multi-step extraction pipeline
@@ -81,10 +104,9 @@ class TextExtractor:
         Args:
             text: Source text
             pipeline: List of extraction steps (each is a dict with method and params)
-            fallback: Fallback value if any step fails
 
         Returns:
-            Final extracted text or fallback
+            Final extracted text, or None if any step fails
         """
         result = text
 
@@ -94,7 +116,7 @@ class TextExtractor:
                 logger.error(
                     f"[TextExtractor] Pipeline step {step_index} missing 'method'"
                 )
-                return fallback
+                return None
 
             try:
                 # Apply extraction method for this step
@@ -114,22 +136,22 @@ class TextExtractor:
                     )
                 else:
                     logger.error(f"[TextExtractor] Unknown pipeline method: {method}")
-                    return fallback
+                    return None
 
                 # If any step returns None, pipeline fails
                 if result is None:
                     logger.warning(
                         f"[TextExtractor] Pipeline step {step_index} ({method}) returned None"
                     )
-                    return fallback
+                    return None
 
             except Exception as e:
                 logger.error(
                     f"[TextExtractor] Pipeline step {step_index} ({method}) failed: {e}"
                 )
-                return fallback
+                return None
 
-        return result if result else fallback
+        return result
 
     def _extract_exact(self, text: str) -> str:
         """Return text as-is"""

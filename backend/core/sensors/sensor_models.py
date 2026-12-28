@@ -7,8 +7,12 @@ Pydantic models for sensor definitions and text extraction.
 
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field, field_validator
+
+from .freshness import SensorFreshness
 from datetime import datetime
 from enum import Enum
+
+from utils.anchored_selector import AnchoredSelector
 
 
 class ExtractionMethod(str, Enum):
@@ -159,6 +163,9 @@ class SensorSource(BaseModel):
     element_resource_id: Optional[str] = None  # Android resource ID
     custom_bounds: Optional[ElementBounds] = None  # For manual selection
     screen_activity: Optional[str] = None  # Screen activity for context
+    # Read the value inside the container holding an anchor label (#27).
+    # When set, it replaces element matching for this sensor.
+    anchored: Optional[AnchoredSelector] = None
 
     @field_validator("custom_bounds", mode="before")
     @classmethod
@@ -293,7 +300,14 @@ class SensorDefinition(BaseModel):
             return "none"
         return v
 
-    # Current State (runtime, not persisted)
+    # Freshness metadata (#26), opt-in. See core/sensors/freshness.py.
+    track_freshness: bool = Field(
+        False,
+        description="Track last attempt, last success and source time separately",
+    )
+    freshness: Optional[SensorFreshness] = None
+
+    # Current State (saved with the sensor, so it survives a restart)
     current_value: Optional[str] = None
     last_updated: Optional[datetime] = None
     error_message: Optional[str] = None
