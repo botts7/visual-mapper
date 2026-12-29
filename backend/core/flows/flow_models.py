@@ -3,7 +3,7 @@ Visual Mapper - Flow Models (Phase 8)
 Advanced sensor collection flows for efficient multi-sensor capture
 """
 
-from typing import Optional, List, Dict, Any, Literal, Tuple
+from typing import Optional, Set, List, Dict, Any, Literal, Tuple
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import datetime
 
@@ -447,6 +447,8 @@ class FlowExecutionResult(BaseModel):
     timestamp: datetime = Field(default_factory=datetime.now)
     # Internal (#26): age labels read in this run
     age_labels: Optional[Any] = Field(None, exclude=True)
+    # Internal (#26): sensors this run tried to read, also if saving that failed
+    tried_sensors: Set[str] = Field(default_factory=set, exclude=True)
     # Internal (#27): readings held back until others agree
     reading_check: Optional[Any] = Field(None, exclude=True)
     # Internal (#27): inside reread_steps, where the app must not be restarted

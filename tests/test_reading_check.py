@@ -213,10 +213,9 @@ class Run:
             device_id=DEVICE,
             name="Flow",
             steps=steps,
-            auto_wake_before=False,
             auto_sleep_after=False,
             start_from_current_screen=True,
-            **{"stop_on_error": False, **options},
+            **{"stop_on_error": False, "auto_wake_before": False, **options},
         )
         with patch("asyncio.sleep", AsyncMock()):
             result = asyncio.run(ex.execute_flow(flow, force_execute=force))
