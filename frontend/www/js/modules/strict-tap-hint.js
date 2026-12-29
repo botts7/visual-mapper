@@ -7,7 +7,7 @@
  * the flows page. Only a click on the button changes a step.
  */
 
-import { classifyTap, strictTapOption } from './risky-tap.js?v=0.4.15-beta.1';
+import { classifyTap, strictTapOption } from './risky-tap.js?v=0.4.15-beta.2';
 
 function escapeHtml(text) {
     return String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);

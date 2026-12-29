@@ -565,6 +565,7 @@ class FlowExecutor:
         result.age_labels = age_labels.AgeLabels(
             self._needed_age_labels(flow.device_id, flow.steps, result.reading_check)
         )
+        planned_reads = self._plan_reads(flow.device_id, flow.steps, result)
 
         # Track learned screens if learn_mode is enabled
         learned_screens = []
@@ -1073,6 +1074,7 @@ class FlowExecutor:
         finally:
             # Also after an error or when the flow is cancelled
             await self._reject_unchecked_readings(result)
+            await self._record_not_reached(flow.device_id, planned_reads, result)
 
             # Auto-sleep screen ONLY if the flow ran to the end (don't sleep if it stopped - user might be using it!)
             if flow.auto_sleep_after and (result.success or result.partial_success):
@@ -1220,6 +1222,11 @@ class FlowExecutor:
             f"{len(group.flows)} flows, app={group.app_package}, "
             f"savings={group.estimated_savings_seconds:.1f}s"
         )
+        all_steps = [step for flow in group.flows for step in flow.steps]
+        result.age_labels = age_labels.AgeLabels(
+            self._needed_age_labels(device_id, all_steps)
+        )
+        planned_reads = self._plan_reads(device_id, all_steps, result)
 
         try:
             # Auto-wake screen
@@ -1248,9 +1255,6 @@ class FlowExecutor:
 
             # Values from an earlier run must not be reused
             self._session_captured_sensors = {}
-            result.age_labels = age_labels.AgeLabels(
-                self._needed_age_labels(device_id, consolidated_steps)
-            )
             stop_on_error = any(flow.stop_on_error for flow in group.flows)
 
             for i, step in enumerate(consolidated_steps):
@@ -1315,6 +1319,9 @@ class FlowExecutor:
             logger.error(
                 f"[FlowExecutor] Consolidated execution error: {e}", exc_info=True
             )
+
+        finally:
+            await self._record_not_reached(device_id, planned_reads, result)
 
         result.execution_time_ms = int((time.time() - start_time) * 1000)
         return result
@@ -2976,12 +2983,14 @@ class FlowExecutor:
                 for sensor, value in sensor_updates
             ]
             freshness_done.update(sensor.sensor_id for sensor, _ in sensor_updates)
+            result.tried_sensors.update(freshness_done)
             if check:
                 readings, rejected = check.split(readings)
                 for reading, reason in rejected:
                     await self._reject_readings([reading], reason, result)
             for sensor, reason in failed_reads:
                 freshness_done.add(sensor.sensor_id)
+                result.tried_sensors.add(sensor.sensor_id)
                 result.age_labels.forget(sensor.sensor_id)
                 if check:
                     check.note_failure(sensor.sensor_id)
@@ -3052,11 +3061,17 @@ class FlowExecutor:
             )
 
         # Persist captured sensor values to disk (fixes stale current_value issue)
+        error = None
         for r in readings:
             r.sensor.current_value = str(r.value) if r.value is not None else None
             r.sensor.last_updated = r.capture_time
-            self.sensor_manager.update_sensor(r.sensor)
-            logger.debug(f"  Persisted {r.sensor.friendly_name} = {r.value}")
+            try:
+                self.sensor_manager.update_sensor(r.sensor)
+                logger.debug(f"  Persisted {r.sensor.friendly_name} = {r.value}")
+            except Exception as e:  # E.g. deleted meanwhile. Save the others first
+                error = error or e
+        if error:
+            raise error
 
     async def _reject_readings(self, readings, reason: str, result) -> None:
         """Readings that must not be published count as failed reads (#27)."""
@@ -3184,6 +3199,53 @@ class FlowExecutor:
         except Exception as e:
             logger.debug(f"  Attribute publish for {sensor.sensor_id}: {e}")
 
+    def _plan_reads(self, device_id: str, steps, result) -> Dict[str, Any]:
+        """Tracked sensors this run should read, with their last attempt (#26)."""
+        planned = {}
+        for step in steps:
+            if step.step_type != FlowStepType.CAPTURE_SENSORS:
+                continue
+            for sensor_id in step.sensor_ids or []:
+                try:
+                    sensor = self.sensor_manager.get_sensor(
+                        device_id, sensor_id
+                    ) or self._find_sensor_by_stable_id(device_id, sensor_id)
+                    # Same rule as in _execute_capture_sensors
+                    if freshness.is_tracked(sensor) and (
+                        result.force_execute
+                        or self._sensor_needs_update(sensor, device_id)[0]
+                        or (
+                            result.reading_check
+                            and result.reading_check.involves(sensor_id)
+                        )
+                        or (result.age_labels and sensor_id in result.age_labels.needed)
+                    ):
+                        planned[sensor_id] = freshness.last_attempt(sensor)
+                except Exception as e:  # The capture step reports it
+                    logger.debug(f"  Could not look up sensor {sensor_id}: {e}")
+        return planned
+
+    async def _record_not_reached(self, device_id: str, planned, result) -> None:
+        """At the end of a run: planned sensors it did not try to read (#26).
+
+        One with a newer attempt was read by something else meanwhile."""
+        for sensor_id, attempt_before in planned.items():
+            if sensor_id in result.tried_sensors:
+                continue
+            try:
+                sensor = self.sensor_manager.get_sensor(
+                    device_id, sensor_id
+                ) or self._find_sensor_by_stable_id(device_id, sensor_id)
+                if (
+                    sensor
+                    and freshness.last_attempt(sensor) == attempt_before
+                    and freshness.record_not_reached(sensor)
+                ):
+                    logger.warning(f"  Not reached: {sensor.friendly_name}")
+                    await self._persist_failed_read(sensor)
+            except Exception as e:
+                logger.debug(f"  Could not record {sensor_id} as not reached: {e}")
+
     async def _record_capture_failures(
         self, device_id: str, sensor_ids, reason: str, result
     ) -> None:
@@ -3191,6 +3253,7 @@ class FlowExecutor:
         now = freshness.utcnow()
         check = getattr(result, "reading_check", None)
         for sensor_id in sensor_ids or []:
+            result.tried_sensors.add(sensor_id)
             result.age_labels.forget(sensor_id)
             if check:
                 check.note_failure(sensor_id)

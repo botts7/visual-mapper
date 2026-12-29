@@ -14,6 +14,10 @@ Opt-in per sensor (SensorDefinition.track_freshness). Keeps three times apart:
 
 On a failed read the last good value and its timestamps stay as they are; only
 last_attempt, capture_status, failure_reason and consecutive_failures change.
+A sensor that a run should have read but never got to (the flow stopped, or its
+page did not open) is marked failed with "not_reached". last_attempt stays: there
+was no attempt. Only sensors of capture steps at the top level of the flow count,
+as a condition or loop may leave its steps out on purpose.
 A configured fallback_value is a failed read too: for opted-in sensors it is not
 published, so a real 0 and a fallback 0 can be told apart.
 
@@ -43,6 +47,7 @@ REASON_EMPTY = "empty_value"
 REASON_EXTRACTION_ERROR = "extraction_error"
 REASON_CAPTURE_ERROR = "capture_error"
 REASON_FALLBACK = "fallback_used"  # only the fallback_value was available
+REASON_NOT_REACHED = "not_reached"  # the run ended without trying to read it
 
 MAX_REASON_LENGTH = 120
 MAX_SOURCE_TEXT_LENGTH = 200
@@ -137,13 +142,29 @@ def record_failure(sensor, reason: str, now: Optional[datetime] = None) -> bool:
     """
     if not is_tracked(sensor):
         return False
-    now = now or utcnow()
     state = _state(sensor)
-    state.last_attempt = now
+    state.last_attempt = now or utcnow()
+    _mark_failed(state, reason)
+    return True
+
+
+def record_not_reached(sensor) -> bool:
+    """Like record_failure(), for a sensor the run never tried to read."""
+    if not is_tracked(sensor):
+        return False
+    _mark_failed(_state(sensor), REASON_NOT_REACHED)
+    return True
+
+
+def _mark_failed(state: SensorFreshness, reason: str) -> None:
     state.capture_status = CAPTURE_FAILED
     state.failure_reason = (reason or "unknown")[:MAX_REASON_LENGTH]
     state.consecutive_failures += 1
-    return True
+
+
+def last_attempt(sensor) -> Optional[datetime]:
+    state = getattr(sensor, "freshness", None)
+    return state.last_attempt if state else None
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
