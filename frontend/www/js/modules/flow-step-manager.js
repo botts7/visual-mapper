@@ -7,7 +7,7 @@
  * v0.0.6: Add move up/down buttons for reordering steps
  */
 
-import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.1';
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.2';
 
 export class FlowStepManager {
     constructor(stepsListElement) {
