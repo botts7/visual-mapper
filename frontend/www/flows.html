@@ -912,7 +912,7 @@
                 return;
             }
 
-            const { success, error, started_at, duration_ms, executed_steps, total_steps } = executionData;
+            const { success, error, started_at, duration_ms, executed_steps, total_steps, nothing_due } = executionData;
 
             // Check if flow has never been executed (success is null/undefined)
             if (success === null || success === undefined) {
@@ -925,7 +925,10 @@
 
             // Create status HTML
             let statusHTML = '';
-            if (success) {
+            if (nothing_due) {
+                const title = `Nothing due - ${timeAgo}\nThe flow ran, but the sensors it came to were not due for an update, so nothing was read`;
+                statusHTML = `<span class="status-none" title="${escapeHtml(title)}">⏭️ Nothing due</span>`;
+            } else if (success) {
                 const title = `Success - ${timeAgo}\n${executed_steps}/${total_steps} steps completed in ${duration_ms}ms`;
                 statusHTML = `<span class="status-success" title="${escapeHtml(title)}">✅ Success</span>`;
             } else {
@@ -974,7 +977,8 @@
                 let historyHTML = '<div style="display: flex; flex-direction: column; gap: 16px;">';
 
                 for (const execution of history.reverse()) {
-                    const statusIcon = execution.success ? '✅' : '❌';
+                    const statusIcon = execution.nothing_due ? '⏭️' : execution.success ? '✅' : '❌';
+                    const statusText = execution.nothing_due ? 'Nothing due' : execution.success ? 'Success' : 'Failed';
                     const statusClass = execution.success ? 'success' : 'failed';
                     // Apply UTC fix for timestamp parsing
                     let startedAtStr = execution.started_at;
@@ -990,7 +994,7 @@
                             <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 12px;">
                                 <div>
                                     <div style="font-weight: 600; margin-bottom: 4px;">
-                                        ${statusIcon} ${execution.success ? 'Success' : 'Failed'}
+                                        ${statusIcon} ${statusText}
                                     </div>
                                     <div style="font-size: 0.875rem; color: var(--text-secondary);">
                                         ${formattedDate} (${timeAgo})
@@ -1012,15 +1016,24 @@
                         `;
                     }
 
+                    if (execution.nothing_due) {
+                        historyHTML += `
+                            <div style="font-size: 0.875rem; color: var(--text-secondary); margin-bottom: 12px;">
+                                The flow ran, but the sensors it came to were not due for an update, so nothing was read.
+                            </div>
+                        `;
+                    }
+
                     // Show step details
                     if (execution.steps && execution.steps.length > 0) {
                         historyHTML += '<div style="margin-top: 12px;"><strong>Steps:</strong></div>';
                         historyHTML += '<div style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px;">';
 
                         for (const step of execution.steps) {
-                            const stepIcon = step.success ? '✓' : '✗';
-                            const stepClass = step.success ? 'success' : 'failed';
-                            const stepColor = step.success ? '#22c55e' : '#ef4444';
+                            const notDue = step.details?.not_due || [];
+                            const leftOut = step.success && (step.details?.skipped || (notDue.length > 0 && !step.details?.due));
+                            const stepIcon = leftOut ? '–' : step.success ? '✓' : '✗';
+                            const stepColor = leftOut ? 'var(--text-secondary)' : step.success ? '#22c55e' : '#ef4444';
 
                             historyHTML += `
                                 <div style="display: flex; gap: 8px; padding: 8px; background: var(--bg-secondary); border-radius: 4px; font-size: 0.875rem;">
@@ -1028,6 +1041,7 @@
                                     <div style="flex: 1;">
                                         <div><strong>${step.step_type}</strong></div>
                                         ${step.description ? `<div style="color: var(--text-secondary);">${escapeHtml(step.description)}</div>` : ''}
+                                        ${notDue.length > 0 ? `<div style="color: var(--text-secondary);">Not due: ${notDue.length} sensor${notDue.length !== 1 ? 's' : ''}</div>` : leftOut ? '<div style="color: var(--text-secondary);">Skipped, its sensors were not due</div>' : ''}
                                         ${!step.success && step.error ? `<div style="color: #ef4444; margin-top: 4px;">${escapeHtml(step.error)}</div>` : ''}
                                     </div>
                                     ${step.duration_ms !== null ? `<div style="color: var(--text-secondary); white-space: nowrap;">${step.duration_ms}ms</div>` : ''}
@@ -1972,7 +1986,7 @@
             if (result.success) {
                 content.innerHTML = `
                     <div class="test-success">
-                        <h4>✅ Flow Execution Successful</h4>
+                        <h4>${result.nothing_due ? '⏭️ Nothing Was Due' : '✅ Flow Execution Successful'}</h4>
                         <div class="execution-summary">
                             <p><strong>Executed Steps:</strong> ${executedSteps} / ${totalSteps}</p>
                             <p><strong>Execution Time:</strong> ${executionTime}ms</p>
@@ -1987,7 +2001,7 @@
                                     ).join('')}
                                 </ul>
                             </div>
-                        ` : '<div style="margin-top: 16px; padding: 12px; background: #fff3e0; border-radius: 8px; border-left: 4px solid #ff9800;"><strong>⚠️ No sensor values captured.</strong> Check if sensors exist and screen was correct.</div>'}
+                        ` : result.nothing_due ? '<div style="margin-top: 16px;">The sensors this run came to were not due for an update, so nothing was read. To read them anyway, run the flow with Force Execute on.</div>' : '<div style="margin-top: 16px; padding: 12px; background: #fff3e0; border-radius: 8px; border-left: 4px solid #ff9800;"><strong>⚠️ No sensor values captured.</strong> Check if sensors exist and screen was correct.</div>'}
                         ${result.learned_screens && result.learned_screens.length > 0 ? `
                             <div class="learned-screens" style="margin-top: 16px; padding: 12px; background: #e3f2fd; border-radius: 8px; border-left: 4px solid #2196F3;">
                                 <h5 style="margin: 0 0 8px 0; color: #1565c0;">🎓 Learn Mode - Captured ${result.learned_screens.length} Screen(s):</h5>
@@ -2058,7 +2072,9 @@
                 // Show execution results
                 showExecutionResults(result);
 
-                if (result.success) {
+                if (result.nothing_due) {
+                    showToast('The flow ran, but no sensor was due', 'info');
+                } else if (result.success) {
                     showToast('Flow test passed!', 'success');
                 } else {
                     showToast('Flow test failed', 'error');
@@ -2101,7 +2117,9 @@
                 // Show execution results
                 showExecutionResults(result);
 
-                if (result.success) {
+                if (result.nothing_due) {
+                    showToast('The flow ran, but no sensor was due', 'info');
+                } else if (result.success) {
                     showToast('Flow test passed!', 'success');
                 } else {
                     showToast('Flow test failed', 'error');
@@ -4432,7 +4450,9 @@
                 // Step 3: Show execution results (pass the flow definition for step details)
                 showExecutionResults(execResult, generatedSmartFlow);
 
-                if (execResult.success) {
+                if (execResult.nothing_due) {
+                    showToast('The flow ran, but no sensor was due', 'info');
+                } else if (execResult.success) {
                     showToast('Flow test passed! You can now save the flow.', 'success');
                 } else {
                     showToast('Flow test failed: ' + (execResult.error_message || 'Unknown error'), 'error');

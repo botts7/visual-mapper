@@ -734,6 +734,7 @@ class FlowService:
         response = {
             "flow_id": result.flow_id,
             "success": result.success,
+            "nothing_due": getattr(result, "nothing_due", False),
             "executed_steps": result.executed_steps,
             "failed_step": result.failed_step,
             "error_message": result.error_message,

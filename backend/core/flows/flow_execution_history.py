@@ -12,11 +12,30 @@ import json
 import logging
 from pathlib import Path
 from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Iterable
 from dataclasses import dataclass, asdict
 from collections import deque
 
 logger = logging.getLogger(__name__)
+
+
+def due_details(
+    not_due: Optional[Iterable[str]],
+    due: Optional[Iterable[str]] = None,
+    skipped: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Step details about sensor intervals (#27). They go in `details` because an
+    older version can't load a history file with fields it doesn't know.
+    """
+    details: Dict[str, Any] = {}
+    if skipped:
+        details["skipped"] = True
+    if not_due:
+        details["not_due"] = sorted(set(not_due))
+    if due:
+        details["due"] = sorted(set(due))
+    return details or None
 
 
 @dataclass
@@ -56,6 +75,16 @@ class FlowExecutionLog:
     def __post_init__(self):
         if self.steps is None:
             self.steps = []
+
+    @property
+    def nothing_due(self) -> bool:
+        """No sensor the run came to was due, so it read nothing (#27)."""
+        details = [step.details or {} for step in self.steps]
+        return (
+            self.success
+            and any(d.get("not_due") for d in details)
+            and not any(d.get("due") for d in details)
+        )
 
 
 class FlowExecutionHistory:
@@ -203,6 +232,23 @@ class FlowExecutionHistory:
             return None
 
         return self._cache[flow_id][-1]
+
+    def last_run_had_nothing_due(self, flow_id: str, last_executed) -> bool:
+        """
+        Whether the run that ended at `last_executed` (aware) had nothing due.
+        Combined runs are not in the history, so its latest entry may be older.
+        """
+        log = self.get_latest_execution(flow_id)
+        if not log or not log.nothing_due or not last_executed:
+            return False
+        try:  # The history has local times without an offset
+            start, end = (
+                datetime.fromisoformat(t).astimezone()
+                for t in (log.started_at, log.completed_at)
+            )
+            return start <= last_executed <= end
+        except (TypeError, ValueError):
+            return False
 
     def get_execution(
         self, flow_id: str, execution_id: str

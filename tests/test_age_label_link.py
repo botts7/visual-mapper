@@ -244,7 +244,9 @@ def test_the_label_page_is_not_skipped_if_it_is_needed(car, linked_is_due):
     tap = {"step_type": "tap", "x": 1, "y": 1}
     steps = [tap, read("range"), tap, read("detail_soc")]
     flow = SimpleNamespace(
-        device_id=DEVICE, steps=[car.env.models.FlowStep(**s) for s in steps]
+        device_id=DEVICE,
+        steps=[car.env.models.FlowStep(**s) for s in steps],
+        update_interval_seconds=60,
     )
     expected = set() if linked_is_due else {0, 1, 2, 3}
     assert ex._analyze_skippable_steps(flow) == expected
@@ -252,8 +254,8 @@ def test_the_label_page_is_not_skipped_if_it_is_needed(car, linked_is_due):
 
 def test_a_linked_sensor_that_becomes_due_during_the_run(car):
     now = datetime.now(timezone.utc)
-    car.change("range", last_updated=now - timedelta(seconds=30))
-    car.change("detail_soc", last_updated=now - timedelta(seconds=58))
+    car.change("range", last_updated=now - timedelta(seconds=5))
+    car.change("detail_soc", last_updated=now - timedelta(seconds=25))
     phone = CarPhone()
     tap = phone.tap
 

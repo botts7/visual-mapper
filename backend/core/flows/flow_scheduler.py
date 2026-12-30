@@ -865,8 +865,10 @@ class FlowScheduler:
                             logger.debug(
                                 f"[FlowScheduler] Flow {queued.flow.flow_id} completed successfully via {method}{fallback_msg}"
                             )
+                            nothing_due = getattr(result, "nothing_due", False)
                             self._log_activity("completed", queued.flow.flow_id, device_id,
-                                               f"Completed successfully via {method}{fallback_msg}",
+                                               f"Completed successfully via {method}{fallback_msg}"
+                                               + (", nothing was due" if nothing_due else ""),
                                                success=True,
                                                details={"steps": result.executed_steps, "method": method})
                         else:
@@ -1632,7 +1634,8 @@ class FlowScheduler:
                         "consolidation_completed",
                         None,
                         device_id,
-                        f"Consolidated execution completed: {len(group.flows)} flows",
+                        f"Consolidated execution completed: {len(group.flows)} flows"
+                        + (", nothing was due" if result.nothing_due else ""),
                         success=True,
                         details={
                             "group_id": group.group_id,

@@ -351,7 +351,9 @@ async def get_flow_execution_history(
         return {
             "flow_id": flow_id,
             "device_id": device_id,
-            "history": [asdict(log) for log in history],
+            "history": [
+                {**asdict(log), "nothing_due": log.nothing_due} for log in history
+            ],
         }
     except HTTPException:
         raise
@@ -593,6 +595,7 @@ async def get_flow_execution_status(device_id: str, flow_id: str):
                 last_error = flow_dict.get("last_error")
                 execution_count = flow_dict.get("execution_count", 0)
                 steps = flow_dict.get("steps", [])
+                run_history = getattr(deps.flow_executor, "execution_history", None)
 
                 return {
                     "flow_id": flow_id,
@@ -600,6 +603,11 @@ async def get_flow_execution_status(device_id: str, flow_id: str):
                     # Frontend-expected fields
                     "success": last_success if last_executed else None,
                     "error": last_error,
+                    "nothing_due": bool(
+                        last_success
+                        and run_history
+                        and run_history.last_run_had_nothing_due(flow_id, last_executed)
+                    ),
                     "started_at": last_executed,
                     "duration_ms": flow_dict.get("last_duration_ms"),
                     "executed_steps": len(steps) if last_success else 0,
