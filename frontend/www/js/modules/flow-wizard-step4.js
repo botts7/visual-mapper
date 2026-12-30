@@ -11,10 +11,10 @@
  * v0.0.17: Pass start-from-current-screen setting to test flow payload
  */
 
-import { showToast } from './toast.js?v=0.4.15-beta.2';
-import FlowStepManager from './flow-step-manager.js?v=0.4.15-beta.2';
-import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.2';
-import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.15-beta.2';
+import { showToast } from './toast.js?v=0.4.15-beta.3';
+import FlowStepManager from './flow-step-manager.js?v=0.4.15-beta.3';
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.3';
+import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.15-beta.3';
 
 function getApiBase() {
     return window.API_BASE || '/api';
