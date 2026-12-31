@@ -29,7 +29,7 @@ from utils.element_finder import SmartElementFinder, ElementMatch
 from utils import anchored_selector, element_matcher, reading_check, strict_tap
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
-from . import learned_path, sensor_due
+from . import learned_path, page_skip, sensor_due
 from .flow_execution_history import (
     FlowExecutionHistory,
     FlowExecutionLog,
@@ -168,23 +168,20 @@ class FlowExecutor:
         Logic:
         - Find each capture_sensors step
         - Check if ALL sensors in that step can be skipped (not due for update)
-        - If yes, also mark preceding navigation steps (tap, swipe) as skippable
-          (up to the previous capture_sensors or launch_app step)
+        - Also mark the steps that only lead to those pages, see page_skip
         """
-        skippable_steps = set()
         if strict_tap.contains_strict_tap(flow.steps):
             # A strict tap (#27) is there for its effect, and needs the steps
             # that lead to its screen. Skipping any would report false success.
-            return skippable_steps
+            return set()
         if reading_check.contains_comparison(flow.steps):
             # Only readings from the same run can be compared (#27)
-            return skippable_steps
+            return set()
         device_id = flow.device_id
         intervals = intervals or sensor_due.RunIntervals([flow])
         needed_labels = self._needed_age_labels(device_id, flow.steps, intervals)
 
-        # Navigation step types that can be skipped if their target capture is skippable
-        nav_step_types = {"tap", "swipe", "wait"}
+        idle_steps = set()
 
         # Find all capture_sensors steps and check if they can be skipped
         for i, step in enumerate(flow.steps):
@@ -211,27 +208,9 @@ class FlowExecutor:
             if not all_skippable:
                 continue
 
-            # This capture_sensors step can be skipped
-            skippable_steps.add(i)
+            idle_steps.add(i)
 
-            # Walk backwards to find navigation steps leading to this capture
-            # Stop at: another capture_sensors, launch_app, restart_app, or start of flow
-            j = i - 1
-            while j >= 0:
-                prev_step = flow.steps[j]
-                prev_type = prev_step.step_type
-
-                # Stop at boundary steps
-                if prev_type in {"capture_sensors", "launch_app", "restart_app", "go_home"}:
-                    break
-
-                # Mark navigation steps as skippable
-                if prev_type in nav_step_types:
-                    skippable_steps.add(j)
-
-                j -= 1
-
-        return skippable_steps
+        return page_skip.steps_to_skip(flow.steps, idle_steps)
 
     def _calculate_dynamic_timeout(self, flow: SensorCollectionFlow) -> int:
         """
@@ -882,12 +861,6 @@ class FlowExecutor:
                             logger.info(
                                 f"  Stopping flow (stop_on_error={flow.stop_on_error})"
                             )
-                            # Complete step log
-                            step_log.completed_at = datetime.now().isoformat()
-                            step_log.duration_ms = int(
-                                (time.time() - step_start) * 1000
-                            )
-                            execution_log.steps.append(step_log)
                             break
 
                     # The next steps would act on the wrong screen, so this stops
