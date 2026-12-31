@@ -220,6 +220,7 @@ class Run:
         with patch("asyncio.sleep", AsyncMock()):
             result = asyncio.run(ex.execute_flow(flow, force_execute=force))
         self.published = ex.published
+        self.history = ex.execution_history
         return result
 
 
@@ -548,7 +549,9 @@ def test_no_step_is_skipped_as_not_due(env):
 
     def skipped(*steps):
         steps = [env.models.FlowStep(**s) for s in (BACK, read("soc"), *steps)]
-        flow = SimpleNamespace(device_id=DEVICE, steps=steps)
+        flow = SimpleNamespace(
+            device_id=DEVICE, steps=steps, update_interval_seconds=60
+        )
         return ex._analyze_skippable_steps(flow)
 
     assert skipped()

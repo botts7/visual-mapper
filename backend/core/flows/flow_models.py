@@ -449,6 +449,12 @@ class FlowExecutionResult(BaseModel):
     age_labels: Optional[Any] = Field(None, exclude=True)
     # Internal (#26): sensors this run tried to read, also if saving that failed
     tried_sensors: Set[str] = Field(default_factory=set, exclude=True)
+    # Internal (#27): how often this run's flows read each sensor
+    intervals: Optional[Any] = Field(None, exclude=True)
+    # Internal (#27): sensors left out because their interval was not over
+    not_due: List[str] = Field(default_factory=list, exclude=True)
+    # Internal (#27): and the others that a capture step came to
+    due: List[str] = Field(default_factory=list, exclude=True)
     # Internal (#27): readings held back until others agree
     reading_check: Optional[Any] = Field(None, exclude=True)
     # Internal (#27): inside reread_steps, where the app must not be restarted
@@ -471,6 +477,11 @@ class FlowExecutionResult(BaseModel):
     strict_mode: bool = False  # Fail on navigation errors
     repair_mode: bool = False  # Auto-update drifted bounds
     force_execute: bool = False  # Bypass sensor-due-check
+
+    @property
+    def nothing_due(self) -> bool:
+        """No sensor the run came to was due, so it read nothing (#27)."""
+        return self.success and bool(self.not_due) and not self.due
 
 
 class FlowList(BaseModel):

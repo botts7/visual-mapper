@@ -11,10 +11,10 @@
  * v0.0.17: Pass start-from-current-screen setting to test flow payload
  */
 
-import { showToast } from './toast.js?v=0.4.15-beta.2';
-import FlowStepManager from './flow-step-manager.js?v=0.4.15-beta.2';
-import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.2';
-import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.15-beta.2';
+import { showToast } from './toast.js?v=0.4.15-beta.3';
+import FlowStepManager from './flow-step-manager.js?v=0.4.15-beta.3';
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15-beta.3';
+import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.15-beta.3';
 
 function getApiBase() {
     return window.API_BASE || '/api';
@@ -594,7 +594,8 @@ export async function testFlow(wizard) {
         if (result.success) {
             testResultsContent.innerHTML = `
                 <div class="test-success">
-                    <h4>✅ Flow Test Passed</h4>
+                    <h4>${result.nothing_due ? '⏭️ Nothing Was Due' : '✅ Flow Test Passed'}</h4>
+                    ${result.nothing_due ? '<p>The sensors were read recently and are not due yet, so nothing was read.</p>' : ''}
                     <p><strong>Executed Steps:</strong> ${executedSteps} / ${wizard.flowSteps.length}</p>
                     <p><strong>Execution Time:</strong> ${executionTime}ms</p>
                     ${stepsHtml}
@@ -610,7 +611,7 @@ export async function testFlow(wizard) {
                     ` : ''}
                 </div>
             `;
-            showToast('Flow test passed!', 'success');
+            showToast(result.nothing_due ? 'The flow ran, but no sensor was due' : 'Flow test passed!', result.nothing_due ? 'info' : 'success');
         } else {
             const failedStep = result.failed_step !== null && result.failed_step !== undefined ? result.failed_step + 1 : 'Unknown';
 

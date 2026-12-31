@@ -29,8 +29,13 @@ from utils.element_finder import SmartElementFinder, ElementMatch
 from utils import anchored_selector, element_matcher, reading_check, strict_tap
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
-from . import learned_path
-from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
+from . import learned_path, sensor_due
+from .flow_execution_history import (
+    FlowExecutionHistory,
+    FlowExecutionLog,
+    FlowStepLog,
+    due_details,
+)
 from core.navigation_manager import NavigationManager
 from ml_components.navigation_models import TransitionAction
 from core.sensors import age_labels, freshness, source_time
@@ -152,7 +157,9 @@ class FlowExecutor:
             hint_info = get_error_with_hint(error_type, error_message)
             result.error_hint = hint_info.get("hint", "")
 
-    def _analyze_skippable_steps(self, flow: SensorCollectionFlow) -> set[int]:
+    def _analyze_skippable_steps(
+        self, flow: SensorCollectionFlow, intervals=None
+    ) -> set[int]:
         """
         Pre-analyze flow to determine which steps can be skipped based on sensor intervals.
 
@@ -173,7 +180,8 @@ class FlowExecutor:
             # Only readings from the same run can be compared (#27)
             return skippable_steps
         device_id = flow.device_id
-        needed_labels = self._needed_age_labels(device_id, flow.steps)
+        intervals = intervals or sensor_due.RunIntervals([flow])
+        needed_labels = self._needed_age_labels(device_id, flow.steps, intervals)
 
         # Navigation step types that can be skipped if their target capture is skippable
         nav_step_types = {"tap", "swipe", "wait"}
@@ -193,7 +201,9 @@ class FlowExecutor:
                 if not sensor:
                     sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
 
-                needs_update, _ = self._sensor_needs_update(sensor, device_id)
+                needs_update, _ = self._sensor_needs_update(
+                    sensor, device_id, sensor_id, intervals
+                )
                 if needs_update or sensor_id in needed_labels:
                     all_skippable = False
                     break
@@ -445,7 +455,9 @@ class FlowExecutor:
             "reason": "unlock_failed"
         }
 
-    def _needed_age_labels(self, device_id: str, steps, check=None) -> set:
+    def _needed_age_labels(
+        self, device_id: str, steps, intervals, check=None
+    ) -> set:
         """
         Sensors to read because one that is due links to their age label (#26).
 
@@ -463,51 +475,24 @@ class FlowExecutor:
                 logger.debug(f"  Could not look up sensor {sensor_id}: {e}")
                 continue
             if age_labels.uses_link(sensor) and (
-                self._sensor_needs_update(sensor, device_id)[1] <= run_seconds
+                self._sensor_needs_update(sensor, device_id, sensor_id, intervals)[1]
+                <= run_seconds
                 or (check and check.involves(sensor_id))
             ):
                 needed.add(sensor.source_time_sensor)
         return needed
 
-    def _sensor_needs_update(self, sensor, device_id: str) -> tuple[bool, float]:
+    def _sensor_needs_update(
+        self, sensor, device_id: str, sensor_id: str = "", intervals=None
+    ) -> tuple[bool, float]:
         """
-        Check if a sensor needs to be updated based on its individual update_interval_seconds.
-
-        Returns:
-            tuple: (needs_update: bool, seconds_until_next: float)
-                   If needs_update is False, seconds_until_next shows when it will need updating
+        (needs_update, seconds until it does), see sensor_due. A sensor can also
+        become due during a long run.
         """
-        if not sensor:
-            return True, 0  # If sensor not found, try to capture anyway
-
-        # If no last_updated, sensor has never been captured - needs update
-        if not sensor.last_updated:
+        seconds = sensor_due.seconds_until_due(sensor)
+        if seconds <= 0 or (intervals and intervals.is_due(sensor_id, sensor)):
             return True, 0
-
-        # Calculate time since last update (use naive UTC for consistency)
-        now = datetime.utcnow()
-        last_updated = sensor.last_updated
-
-        # Handle string datetime (from JSON deserialization)
-        if isinstance(last_updated, str):
-            try:
-                last_updated = datetime.fromisoformat(last_updated.replace('Z', '+00:00'))
-            except ValueError:
-                return True, 0  # Can't parse, needs update
-
-        # Ensure both are naive for comparison (strip timezone if present)
-        if hasattr(last_updated, 'tzinfo') and last_updated.tzinfo is not None:
-            last_updated = last_updated.astimezone(timezone.utc).replace(tzinfo=None)
-
-        elapsed_seconds = (now - last_updated).total_seconds()
-        interval = sensor.update_interval_seconds
-
-        if elapsed_seconds >= interval:
-            return True, 0  # Interval elapsed, needs update
-
-        # Doesn't need update yet
-        seconds_until_next = interval - elapsed_seconds
-        return False, seconds_until_next
+        return False, seconds
 
     async def execute_flow(
         self,
@@ -562,8 +547,11 @@ class FlowExecutor:
             force_execute=force_execute,
         )
         result.reading_check = reading_check.ReadingCheck.for_steps(flow.steps)
+        result.intervals = sensor_due.RunIntervals([flow])
         result.age_labels = age_labels.AgeLabels(
-            self._needed_age_labels(flow.device_id, flow.steps, result.reading_check)
+            self._needed_age_labels(
+                flow.device_id, flow.steps, result.intervals, result.reading_check
+            )
         )
         planned_reads = self._plan_reads(flow.device_id, flow.steps, result)
 
@@ -607,7 +595,7 @@ class FlowExecutor:
             skippable_steps = set()
             logger.info(f"[FlowExecutor] Force execute: ALL steps will run (ignoring sensor intervals)")
         else:
-            skippable_steps = self._analyze_skippable_steps(flow)
+            skippable_steps = self._analyze_skippable_steps(flow, result.intervals)
             if skippable_steps:
                 logger.info(f"[FlowExecutor] Page-skip optimization: {len(skippable_steps)} steps can be skipped (sensors not due)")
 
@@ -773,6 +761,20 @@ class FlowExecutor:
                     step_desc = step.description or f"Step {i+1}: {step.step_type}"
                     logger.info(f"  [Skip] {step_desc} (sensors not due for update)")
                     result.executed_steps += 1  # Count as executed (skipped successfully)
+                    result.not_due.extend(step.sensor_ids or [])
+                    now = datetime.now().isoformat()
+                    execution_log.steps.append(
+                        FlowStepLog(
+                            step_index=i,
+                            step_type=step.step_type,
+                            description=step_desc,
+                            started_at=now,
+                            completed_at=now,
+                            success=True,
+                            duration_ms=0,
+                            details=due_details(step.sensor_ids, skipped=True),
+                        )
+                    )
                     continue
 
                 # Log step execution
@@ -791,6 +793,8 @@ class FlowExecutor:
 
                 # Track sensors captured before this step (to find new ones)
                 sensors_before = set(result.captured_sensors.keys())
+                not_due_before = len(result.not_due)
+                due_before = len(result.due)
 
                 # If a tap leads to a different screen, set expected_activity to help navigation
                 if step.step_type == FlowStepType.TAP and not step.expected_activity:
@@ -987,6 +991,10 @@ class FlowExecutor:
 
                 finally:
                     # Complete step log
+                    step_log.details = due_details(
+                        result.not_due[not_due_before:],
+                        result.due[due_before:],
+                    )
                     step_log.completed_at = datetime.now().isoformat()
                     step_log.duration_ms = int((time.time() - step_start) * 1000)
                     execution_log.steps.append(step_log)
@@ -1223,8 +1231,9 @@ class FlowExecutor:
             f"savings={group.estimated_savings_seconds:.1f}s"
         )
         all_steps = [step for flow in group.flows for step in flow.steps]
+        result.intervals = sensor_due.RunIntervals(group.flows)
         result.age_labels = age_labels.AgeLabels(
-            self._needed_age_labels(device_id, all_steps)
+            self._needed_age_labels(device_id, all_steps, result.intervals)
         )
         planned_reads = self._plan_reads(device_id, all_steps, result)
 
@@ -2483,7 +2492,9 @@ class FlowExecutor:
                 # Try stable ID lookup
                 sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
 
-            needs_update, seconds_until = self._sensor_needs_update(sensor, device_id)
+            needs_update, seconds_until = self._sensor_needs_update(
+                sensor, device_id, sensor_id, getattr(result, "intervals", None)
+            )
             check = getattr(result, "reading_check", None)
             if check and check.involves(sensor_id):
                 needs_update = True
@@ -2495,8 +2506,11 @@ class FlowExecutor:
             else:
                 sensors_skipped.append((sensor_id, sensor.friendly_name if sensor else sensor_id, seconds_until))
 
+        result.due.extend(sensors_to_capture)
+
         # Log skipped sensors
         if sensors_skipped:
+            result.not_due.extend(sensor_id for sensor_id, _, _ in sensors_skipped)
             skipped_names = [f"{name} ({int(secs)}s remaining)" for _, name, secs in sensors_skipped]
             logger.info(f"  [Interval] Skipping {len(sensors_skipped)} sensors (not due yet): {', '.join(skipped_names)}")
 
@@ -3065,6 +3079,8 @@ class FlowExecutor:
         for r in readings:
             r.sensor.current_value = str(r.value) if r.value is not None else None
             r.sensor.last_updated = r.capture_time
+            if getattr(result, "intervals", None):
+                result.intervals.note_reading(r.sensor)
             try:
                 self.sensor_manager.update_sensor(r.sensor)
                 logger.debug(f"  Persisted {r.sensor.friendly_name} = {r.value}")
@@ -3213,7 +3229,9 @@ class FlowExecutor:
                     # Same rule as in _execute_capture_sensors
                     if freshness.is_tracked(sensor) and (
                         result.force_execute
-                        or self._sensor_needs_update(sensor, device_id)[0]
+                        or self._sensor_needs_update(
+                            sensor, device_id, sensor_id, result.intervals
+                        )[0]
                         or (
                             result.reading_check
                             and result.reading_check.involves(sensor_id)

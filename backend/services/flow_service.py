@@ -594,6 +594,10 @@ class FlowService:
         success = self.flow_manager.delete_flow(device_id, flow_id)
         if not success:
             raise self._change_failed("delete", device_id, flow_id)
+        # The wizard deletes its test flow after each test, so old histories
+        # would pile up. The same flow can still be in another device's file.
+        if all(f.flow_id != flow_id for f in self.flow_manager.get_all_flows()):
+            self.flow_executor.execution_history.delete_history(flow_id)
         return True
 
     def _change_failed(
@@ -734,6 +738,7 @@ class FlowService:
         response = {
             "flow_id": result.flow_id,
             "success": result.success,
+            "nothing_due": getattr(result, "nothing_due", False),
             "executed_steps": result.executed_steps,
             "failed_step": result.failed_step,
             "error_message": result.error_message,
