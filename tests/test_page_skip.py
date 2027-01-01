@@ -29,6 +29,8 @@ KINDS = {
     "b": "go_back",
     "v": "validate_screen",
     "x": "text",
+    "c": "conditional",
+    "R": "restart_app",
     "D": "capture_sensors",
     "n": "capture_sensors",
 }
@@ -81,6 +83,21 @@ KINDS = {
         ("LtnLtD", "LLtD"),
         ("LtnHLtD", "LHLtD"),
         ("LtntDLtn", "LttDL"),
+        # A condition may open any number of pages
+        ("LcbtnbtD", "LcbtbtD"),
+        ("LcLtnbtDb", "LcLtbtDb"),
+        # A tap after the last reading of a page is there for what it does
+        ("LtntbbtDb", "LttbbtDb"),
+        # A swipe may open a panel, which "go back" closes
+        ("Lsnb", "Lsb"),
+        # Nothing due, and the next run starts on the same page
+        ("snb", ""),
+        ("tnb", ""),
+        # No app is opened, so the next run starts on the tab where this one ends
+        ("tDtn", "tDt"),
+        # Such a flow may also start on another page than the first
+        ("tnbtD", "tbtD"),
+        ("tnbtDb", "tDb"),
         # Without anything to leave out
         ("LtDbtD", "LtDbtD"),
         ("Ltsb", "Ltsb"),
@@ -89,6 +106,27 @@ KINDS = {
 )
 def test_which_steps_run(env, flow, runs):  # noqa: F811
     steps = [SimpleNamespace(step_type=KINDS[letter]) for letter in flow]
+    idle = {i for i, letter in enumerate(flow) if letter == "n"}
+    skip = env.executor.page_skip.steps_to_skip(steps, idle)
+    assert "".join(c for i, c in enumerate(flow) if i not in skip) == runs
+
+
+@pytest.mark.parametrize(
+    "flow, runs",
+    [
+        # Ends on another page, where opening the app does nothing
+        ("LtnbtD", "LtbtD"),
+        ("LtDLtnbtDb", "LtDLtbtDb"),
+        # Ends on the first page, or the app is really restarted
+        ("LtnbtDb", "LtDb"),
+        ("RtnbtD", "RtD"),
+    ],
+)
+def test_opening_an_app_that_shows_its_screen_already(env, flow, runs):  # noqa: F811
+    steps = [
+        SimpleNamespace(step_type=KINDS[letter], screen_activity="com.car/.Main")
+        for letter in flow
+    ]
     idle = {i for i, letter in enumerate(flow) if letter == "n"}
     skip = env.executor.page_skip.steps_to_skip(steps, idle)
     assert "".join(c for i, c in enumerate(flow) if i not in skip) == runs
@@ -155,3 +193,26 @@ def test_a_failed_step_is_in_the_history_once(run, stop):  # noqa: F811
     failed = log.steps[1]
     assert not failed.success and failed.error and failed.completed_at
     assert failed.duration_ms is not None
+
+
+class Activities(Pages):
+    """Every page has an activity of its own."""
+
+    async def get_current_activity(self, _device):
+        return f"com.example.car/.Page{self.depth}"
+
+
+@pytest.mark.parametrize(
+    "steps, log",
+    [
+        ([TAP, read("range"), BACK], ["tap", "back"]),
+        ([TAP, read("range")], ["tap", "back"]),
+        ([TAP, BACK, TAP, read("range")], ["tap", "back", "tap", "back"]),
+    ],
+)
+def test_backtrack_counts_the_go_backs_of_the_flow(run, steps, log):  # noqa: F811
+    phone = Activities("detail")
+    result = run(phone, steps)
+    assert result.success, result.error_message
+    assert phone.log == log
+    assert phone.depth == 0

@@ -785,7 +785,10 @@ class FlowExecutor:
 
                 # Track activity before step for backtrack counting
                 activity_before_step = None
-                if flow.backtrack_after and step.step_type == FlowStepType.TAP:
+                if flow.backtrack_after and step.step_type in (
+                    FlowStepType.TAP,
+                    FlowStepType.GO_BACK,
+                ):
                     try:
                         activity_before_step = (
                             await self.adb_bridge.get_current_activity(flow.device_id)
@@ -879,13 +882,9 @@ class FlowExecutor:
 
                     result.executed_steps += 1
 
-                    # Track navigation depth for backtrack (count screen-changing taps)
-                    if (
-                        flow.backtrack_after
-                        and step.step_type == FlowStepType.TAP
-                        and success
-                        and activity_before_step
-                    ):
+                    # Track navigation depth for backtrack: count taps that change
+                    # the screen, less the "go back" steps that do
+                    if success and activity_before_step:
                         try:
                             activity_after_step = (
                                 await self.adb_bridge.get_current_activity(
@@ -896,8 +895,10 @@ class FlowExecutor:
                                 activity_after_step
                                 and activity_after_step != activity_before_step
                             ):
-                                # Screen changed - increment navigation depth
-                                navigation_depth += 1
+                                if step.step_type == FlowStepType.GO_BACK:
+                                    navigation_depth = max(0, navigation_depth - 1)
+                                else:
+                                    navigation_depth += 1
                                 logger.debug(
                                     f"  [Backtrack] Navigation depth now: {navigation_depth}"
                                 )
@@ -2547,6 +2548,12 @@ class FlowExecutor:
                 if current_activity and "/" in current_activity
                 else current_activity
             )
+
+            if not result.reading_again:
+                if current_package:
+                    result.apps_read.add(current_package)
+            elif result.apps_read and current_package not in result.apps_read:
+                raise RuntimeError("the app is not open")
 
             # Check if on correct ACTIVITY (specific screen within app)
             if expected_activity:

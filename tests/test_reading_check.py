@@ -651,3 +651,18 @@ def test_the_real_constructor_knows_the_step(env, tmp_path, monkeypatch):
     )
     handler = ex.step_handlers["compare_sensors"]
     assert handler.__func__ is cls._execute_compare_sensors
+
+
+def test_a_second_reading_from_another_app_is_refused(run):
+    """Ids like android:id/summary don't tell which app is open."""
+
+    class OtherApp(Phone):
+        async def get_current_activity(self, _device):
+            away = "KEYCODE_BACK" in " ".join(self.log)
+            return "com.other/.Main" if away else MAIN
+
+    phone = OtherApp(visit(detail="60 %"), visit(soc="11 %", detail="11 %"))
+    run(phone, [*STEPS, compare(reread_steps=REREAD)])
+    assert run.published.get("soc") != ["11"]
+    assert "11" not in run.published.get("soc", [])
+    assert run.status("soc")[1:] == ("failed", "capture_error: the app is not open")

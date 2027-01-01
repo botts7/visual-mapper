@@ -459,6 +459,8 @@ class FlowExecutionResult(BaseModel):
     reading_check: Optional[Any] = Field(None, exclude=True)
     # Internal (#27): inside reread_steps, where the app must not be restarted
     reading_again: bool = Field(False, exclude=True)
+    # Internal (#27): the apps this run read from. A second reading stays in them
+    apps_read: Set[str] = Field(default_factory=set, exclude=True)
     # Internal (#27): the phone may be on any screen, so run no more steps
     stop_flow: bool = Field(False, exclude=True)
     # Internal: the last launch_app did not reach its screen, so stop the flow
