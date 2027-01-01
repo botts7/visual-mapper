@@ -653,6 +653,40 @@ def test_the_real_constructor_knows_the_step(env, tmp_path, monkeypatch):
     assert handler.__func__ is cls._execute_compare_sensors
 
 
+@pytest.mark.parametrize("unknown", ["", "PopupWindow:1a2b"])
+def test_a_second_reading_does_not_need_a_known_app(run, unknown):
+    class Busy(Phone):
+        async def get_current_activity(self, _device):
+            return unknown if len(self.visits) == 1 else MAIN
+
+    phone = Busy(visit(detail="60 %"), visit())
+    assert run(phone, [*STEPS, compare(reread_steps=REREAD)]).success
+    assert run.status("soc")[:2] == ("68", "ok")
+
+
+def test_a_second_reading_after_the_app_had_to_be_opened(run):
+    """Counted is the app that was read, not the one that was open before."""
+
+    class Recovers(Phone):
+        opened = False
+
+        async def get_current_activity(self, _device):
+            return MAIN if self.opened else "com.other/.Main"
+
+        async def stop_app(self, *_):
+            pass
+
+        async def launch_app(self, *_):
+            self.opened = True
+            return True
+
+    phone = Recovers(visit(detail="60 %"), visit())
+    steps = [dict(s) for s in STEPS]
+    steps[0]["screen_package"] = MAIN.split("/")[0]
+    assert run(phone, [*steps, compare(reread_steps=REREAD)]).success
+    assert run.status("soc")[:2] == ("68", "ok")
+
+
 def test_a_second_reading_from_another_app_is_refused(run):
     """Ids like android:id/summary don't tell which app is open."""
 

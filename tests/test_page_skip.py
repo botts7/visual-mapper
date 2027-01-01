@@ -4,6 +4,7 @@ The taps that led to such a page were left out, but not the "go back" after it,
 which then left the app. A page opened from it lost the tap it needed.
 """
 
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -132,6 +133,12 @@ def test_opening_an_app_that_shows_its_screen_already(env, flow, runs):  # noqa:
     assert "".join(c for i, c in enumerate(flow) if i not in skip) == runs
 
 
+def test_a_flow_that_starts_anywhere_opens_its_pages(env):  # noqa: F811
+    steps = [SimpleNamespace(step_type=KINDS[letter]) for letter in "LtnbtD"]
+    skip = env.executor.page_skip.steps_to_skip(steps, {2}, resets_app=False)
+    assert skip == {2}
+
+
 class Pages(Phone):
     """Taps open one page after the other, back closes the last one."""
 
@@ -196,10 +203,17 @@ def test_a_failed_step_is_in_the_history_once(run, stop):  # noqa: F811
 
 
 class Activities(Pages):
-    """Every page has an activity of its own."""
+    """Every page has an activity of its own. Android reports a change late."""
+
+    reported = 0
 
     async def get_current_activity(self, _device):
-        return f"com.example.car/.Page{self.depth}"
+        asyncio.sleep.side_effect = self.wait  # Replaced by a mock in `run`
+        self.reported = max(self.reported, self.depth)
+        return f"com.example.car/.Page{self.reported}"
+
+    async def wait(self, *_):
+        self.reported = self.depth
 
 
 @pytest.mark.parametrize(
@@ -208,9 +222,10 @@ class Activities(Pages):
         ([TAP, read("range"), BACK], ["tap", "back"]),
         ([TAP, read("range")], ["tap", "back"]),
         ([TAP, BACK, TAP, read("range")], ["tap", "back", "tap", "back"]),
+        ([TAP, BACK, TAP, BACK, read("detail_soc")], ["tap", "back", "tap", "back"]),
     ],
 )
-def test_backtrack_counts_the_go_backs_of_the_flow(run, steps, log):  # noqa: F811
+def test_backtrack_stops_on_the_page_where_the_flow_started(run, steps, log):  # noqa: F811
     phone = Activities("detail")
     result = run(phone, steps)
     assert result.success, result.error_message

@@ -31,26 +31,29 @@ STAYS_ON_PAGE = {
 }
 
 
-def steps_to_skip(steps: Sequence, idle: Set[int]) -> Set[int]:
+def steps_to_skip(
+    steps: Sequence, idle: Set[int], resets_app: bool = True
+) -> Set[int]:
     """
     Indexes of the steps to leave out.
 
     Args:
         steps: The steps of the flow
         idle: Indexes of the capture steps without a sensor that is due
+        resets_app: Whether the app is closed first if the flow starts by opening it
     """
     skip = set(idle)
     returns = _returns_to_first_page(steps)
     start = 0
     for i in range(len(steps) + 1):
         if i == len(steps) or steps[i].step_type in RESETS:
-            on_first_page = returns or _restarts_app(steps, start - 1)
+            on_first_page = returns or _restarts_app(steps, start - 1, resets_app)
             skip |= _skip_between_resets(steps, idle, start, i, on_first_page)
             start = i + 1
     return skip
 
 
-def _restarts_app(steps: Sequence, i: int) -> bool:
+def _restarts_app(steps: Sequence, i: int, resets_app: bool) -> bool:
     """Whether the app is on its first page after step i, wherever it was before"""
     if i < 0:
         return False
@@ -61,6 +64,7 @@ def _restarts_app(steps: Sequence, i: int) -> bool:
     # come back from the background on the page where it was.
     return (
         i == 0
+        and resets_app
         and steps[i].step_type == "launch_app"
         and not getattr(steps[i], "expected_activity", None)
         and not getattr(steps[i], "screen_activity", None)
