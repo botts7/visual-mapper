@@ -27,6 +27,7 @@ from .flow_models import (
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
 from utils import anchored_selector, element_matcher, reading_check, strict_tap
+from utils.resource_id import app_package
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
 from . import learned_path, page_skip, sensor_due
@@ -2530,15 +2531,10 @@ class FlowExecutor:
                 first_sensor = self.sensor_manager.get_sensor(
                     device_id, step.sensor_ids[0]
                 )
-                if (
-                    first_sensor
-                    and first_sensor.source
-                    and first_sensor.source.element_resource_id
-                ):
-                    # Extract package from resource ID (e.g., "com.byd.bydautolink:id/tem_tv" -> "com.byd.bydautolink")
-                    resource_id = first_sensor.source.element_resource_id
-                    if ":id/" in resource_id:
-                        expected_package = resource_id.split(":id/")[0]
+                if first_sensor and first_sensor.source:
+                    expected_package = app_package(
+                        first_sensor.source.element_resource_id
+                    )
 
             current_activity = await self.adb_bridge.get_current_activity(device_id)
             current_package = (
