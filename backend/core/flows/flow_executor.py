@@ -27,9 +27,10 @@ from .flow_models import (
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
 from utils import anchored_selector, element_matcher, reading_check, strict_tap
+from utils.resource_id import app_package
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
-from . import learned_path, sensor_due
+from . import learned_path, page_skip, sensor_due
 from .flow_execution_history import (
     FlowExecutionHistory,
     FlowExecutionLog,
@@ -168,23 +169,20 @@ class FlowExecutor:
         Logic:
         - Find each capture_sensors step
         - Check if ALL sensors in that step can be skipped (not due for update)
-        - If yes, also mark preceding navigation steps (tap, swipe) as skippable
-          (up to the previous capture_sensors or launch_app step)
+        - Also mark the steps that only lead to those pages, see page_skip
         """
-        skippable_steps = set()
         if strict_tap.contains_strict_tap(flow.steps):
             # A strict tap (#27) is there for its effect, and needs the steps
             # that lead to its screen. Skipping any would report false success.
-            return skippable_steps
+            return set()
         if reading_check.contains_comparison(flow.steps):
             # Only readings from the same run can be compared (#27)
-            return skippable_steps
+            return set()
         device_id = flow.device_id
         intervals = intervals or sensor_due.RunIntervals([flow])
         needed_labels = self._needed_age_labels(device_id, flow.steps, intervals)
 
-        # Navigation step types that can be skipped if their target capture is skippable
-        nav_step_types = {"tap", "swipe", "wait"}
+        idle_steps = set()
 
         # Find all capture_sensors steps and check if they can be skipped
         for i, step in enumerate(flow.steps):
@@ -211,27 +209,13 @@ class FlowExecutor:
             if not all_skippable:
                 continue
 
-            # This capture_sensors step can be skipped
-            skippable_steps.add(i)
+            idle_steps.add(i)
 
-            # Walk backwards to find navigation steps leading to this capture
-            # Stop at: another capture_sensors, launch_app, restart_app, or start of flow
-            j = i - 1
-            while j >= 0:
-                prev_step = flow.steps[j]
-                prev_type = prev_step.step_type
-
-                # Stop at boundary steps
-                if prev_type in {"capture_sensors", "launch_app", "restart_app", "go_home"}:
-                    break
-
-                # Mark navigation steps as skippable
-                if prev_type in nav_step_types:
-                    skippable_steps.add(j)
-
-                j -= 1
-
-        return skippable_steps
+        return page_skip.steps_to_skip(
+            flow.steps,
+            idle_steps,
+            resets_app=not getattr(flow, "start_from_current_screen", False),
+        )
 
     def _calculate_dynamic_timeout(self, flow: SensorCollectionFlow) -> int:
         """
@@ -882,12 +866,6 @@ class FlowExecutor:
                             logger.info(
                                 f"  Stopping flow (stop_on_error={flow.stop_on_error})"
                             )
-                            # Complete step log
-                            step_log.completed_at = datetime.now().isoformat()
-                            step_log.duration_ms = int(
-                                (time.time() - step_start) * 1000
-                            )
-                            execution_log.steps.append(step_log)
                             break
 
                     # The next steps would act on the wrong screen, so this stops
@@ -905,13 +883,11 @@ class FlowExecutor:
 
                     result.executed_steps += 1
 
+                    if step.step_type in page_skip.RESETS:
+                        navigation_depth = 0
+
                     # Track navigation depth for backtrack (count screen-changing taps)
-                    if (
-                        flow.backtrack_after
-                        and step.step_type == FlowStepType.TAP
-                        and success
-                        and activity_before_step
-                    ):
+                    if success and activity_before_step:
                         try:
                             activity_after_step = (
                                 await self.adb_bridge.get_current_activity(
@@ -922,7 +898,8 @@ class FlowExecutor:
                                 activity_after_step
                                 and activity_after_step != activity_before_step
                             ):
-                                # Screen changed - increment navigation depth
+                                if not navigation_depth:
+                                    starting_activity = activity_before_step
                                 navigation_depth += 1
                                 logger.debug(
                                     f"  [Backtrack] Navigation depth now: {navigation_depth}"
@@ -1039,10 +1016,18 @@ class FlowExecutor:
                 # Backtrack: Navigate back to starting screen for faster next run
                 if flow.backtrack_after and navigation_depth > 0:
                     logger.info(
-                        f"  [Backtrack] Navigating back {navigation_depth} screen(s) to starting position"
+                        f"  [Backtrack] Navigating back up to {navigation_depth} screen(s) to starting position"
                     )
                     try:
                         for back_step in range(navigation_depth):
+                            # The flow may have gone back itself
+                            await asyncio.sleep(0.3)
+                            if starting_activity == (
+                                await self.adb_bridge.get_current_activity(
+                                    flow.device_id
+                                )
+                            ):
+                                break
                             await self.adb_bridge.keyevent(
                                 flow.device_id, "KEYCODE_BACK"
                             )
@@ -2557,15 +2542,10 @@ class FlowExecutor:
                 first_sensor = self.sensor_manager.get_sensor(
                     device_id, step.sensor_ids[0]
                 )
-                if (
-                    first_sensor
-                    and first_sensor.source
-                    and first_sensor.source.element_resource_id
-                ):
-                    # Extract package from resource ID (e.g., "com.byd.bydautolink:id/tem_tv" -> "com.byd.bydautolink")
-                    resource_id = first_sensor.source.element_resource_id
-                    if ":id/" in resource_id:
-                        expected_package = resource_id.split(":id/")[0]
+                if first_sensor and first_sensor.source:
+                    expected_package = app_package(
+                        first_sensor.source.element_resource_id
+                    )
 
             current_activity = await self.adb_bridge.get_current_activity(device_id)
             current_package = (
@@ -2764,6 +2744,9 @@ class FlowExecutor:
                         )
                 else:
                     logger.debug(f"  Correct app in foreground: {current_package}")
+
+            if result.reading_check:
+                await self._check_app_of_second_reading(device_id, result)
 
             # 1. Capture screenshot
             screenshot_bytes = await self.adb_bridge.capture_screenshot(device_id)
@@ -3116,6 +3099,17 @@ class FlowExecutor:
             if sensor:
                 current.append(dataclasses.replace(r, sensor=sensor))
         return current
+
+    async def _check_app_of_second_reading(self, device_id: str, result) -> None:
+        """A second reading may only come from an app this run already read from."""
+        activity = await self.adb_bridge.get_current_activity(device_id)
+        package, separator, _ = (activity or "").partition("/")
+        if not separator:  # Not known, such as for a popup
+            return
+        if not result.reading_again:
+            result.apps_read.add(package)
+        elif result.apps_read and package not in result.apps_read:
+            raise RuntimeError("the app is not open")
 
     async def _reject_unchecked_readings(self, result) -> List[str]:
         """At the end of a flow: readings whose comparison was never reached."""
