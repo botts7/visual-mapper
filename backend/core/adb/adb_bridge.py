@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -1941,6 +1942,7 @@ class ADBBridge:
                             "focused": node.get("focused") == "true",
                             # Added for height estimation
                             "content_desc": node.get("content-desc", ""),
+                            "package": node.get("package", ""),
                             "scrollable": node.get("scrollable") == "true",
                             "path": path_str,
                             "parent_path": parent_path,
@@ -2570,7 +2572,9 @@ class ADBBridge:
                 # Wake sequence
                 await conn.shell("input keyevent 224")  # WAKEUP
                 await asyncio.sleep(0.3)
-                await conn.shell("input keyevent 26")  # POWER backup
+                # POWER toggles, so only use it as a backup when WAKEUP didn't work
+                if not await self.is_screen_on(device_id):
+                    await conn.shell("input keyevent 26")  # POWER backup
 
                 # Samsung needs longer stabilization (1.5s base + progressive delay)
                 await asyncio.sleep(1.5 + retry_delay)
@@ -3893,9 +3897,14 @@ class ADBBridge:
             logger.info(f"[ADBBridge] Launching app {package_name} on {device_id}")
 
             # Use monkey to launch app (works without knowing activity name)
-            await conn.shell(
+            output = await conn.shell(
                 f"monkey -p {package_name} -c android.intent.category.LAUNCHER 1"
             )
+            if "No activities found" in (output or ""):
+                logger.error(
+                    f"[ADBBridge] {package_name} is not installed or cannot be opened"
+                )
+                return False
 
             # Wait for app to launch
             await asyncio.sleep(0.5)
@@ -3905,6 +3914,33 @@ class ADBBridge:
         except Exception as e:
             logger.error(f"[ADBBridge] Failed to launch app {package_name}: {e}")
             return False
+
+    async def start_activity(self, device_id: str, component: str) -> bool:
+        """
+        Launch a specific activity.
+
+        Args:
+            device_id: Device identifier
+            component: Full component name (e.g., "com.app/.MainActivity")
+
+        Returns:
+            True if Android accepted the launch. Apps can block this for screens
+            they do not export, so check the current activity afterwards.
+
+        Raises:
+            ValueError: If device not connected
+        """
+        conn, resolved_id = await self._resolve_device_connection(device_id)
+        if not conn:
+            raise ValueError(f"Device not connected: {device_id}")
+
+        output = await conn.shell(f"am start -n {shlex.quote(component)}") or ""
+        if "Error" in output or "Exception" in output:
+            logger.warning(
+                f"[ADBBridge] Could not start {component} on {resolved_id}: {output.strip()}"
+            )
+            return False
+        return True
 
     async def _ensure_clean_ui_state(
         self, device_id: str, conn, resolved_id: str, max_attempts: int = 8

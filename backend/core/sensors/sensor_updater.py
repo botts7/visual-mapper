@@ -12,6 +12,9 @@ from core.adb.adb_bridge import ADBBridge
 from .sensor_manager import SensorManager
 from .text_extractor import TextExtractor
 from core.mqtt.mqtt_manager import MQTTManager
+from services.sensor_publish import sensor_attributes
+from . import age_labels, freshness, source_time
+from utils import anchored_selector, element_matcher
 
 logger = logging.getLogger(__name__)
 
@@ -264,10 +267,21 @@ class SensorUpdater:
                     await asyncio.sleep(min_interval)
                     continue
 
-                # Extract UI elements (bounds_only=True for 30-40% faster parsing)
+                # Extract UI elements (bounds_only=True for 30-40% faster parsing).
+                # An age label (#26) can be a content_desc, which needs the full dump.
+                # It counts from the moment of the dump, so not a cached one either.
+                # The same goes for sensors found by content_desc (#27).
+                needs_full_dump = any(
+                    source_time.uses_label(s)
+                    or element_matcher.sensor_uses_content_desc(s)
+                    for s in enabled_sensors
+                )
                 try:
+                    snapshot_time = freshness.utcnow()
                     ui_elements = await self.adb_bridge.get_ui_elements(
-                        device_id, bounds_only=True
+                        device_id,
+                        force_refresh=needs_full_dump,
+                        bounds_only=not needs_full_dump,
                     )
                     logger.debug(
                         f"[SensorUpdater] {device_id}: Extracted {len(ui_elements)} UI elements (fast mode)"
@@ -282,7 +296,9 @@ class SensorUpdater:
                 # Update each sensor
                 for sensor in enabled_sensors:
                     try:
-                        await self._update_sensor(sensor, screenshot_bytes, ui_elements)
+                        await self._update_sensor(
+                            sensor, screenshot_bytes, ui_elements, snapshot_time
+                        )
                     except Exception as e:
                         logger.error(
                             f"[SensorUpdater] {device_id}: Failed to update sensor {sensor.sensor_id}: {e}"
@@ -301,20 +317,57 @@ class SensorUpdater:
                 )
                 await asyncio.sleep(30)  # Wait before retrying
 
-    async def _update_sensor(self, sensor, screenshot_bytes, ui_elements):
+    async def _record_failed_read(self, sensor, reason: str) -> None:
+        """Freshness (#26): keep the last good value, record the failed read."""
+        if not freshness.record_failure(sensor, reason):
+            return
+        self.sensor_manager.update_sensor(sensor)
+        await self.mqtt_manager.publish_attributes(sensor, sensor_attributes(sensor))
+
+    async def _update_sensor(
+        self, sensor, screenshot_bytes, ui_elements, snapshot_time=None
+    ):
         """Update a single sensor and publish to MQTT"""
+        used_fallback = False
         try:
             # Extract value based on sensor source type
             if sensor.source.source_type == "element":
                 # Extract text from element
-                element = next(
-                    (
-                        el
-                        for el in ui_elements
-                        if el.get("resource_id") == sensor.source.element_resource_id
-                    ),
-                    None,
-                )
+                anchored = getattr(sensor.source, "anchored", None)
+                desc_spec = element_matcher.source_spec(sensor.source)
+                if anchored:
+                    # #27: never fall back to a resource_id guess
+                    resolved = anchored_selector.resolve(ui_elements or [], anchored)
+                    element = (
+                        {**resolved.element, "text": resolved.text}
+                        if resolved.found
+                        else None
+                    )
+                    if not resolved.found:
+                        logger.debug(
+                            f"[SensorUpdater] Anchored selector for {sensor.sensor_id}: {resolved.error}"
+                        )
+                elif desc_spec:
+                    # #27: one match or none, no resource_id guess either
+                    found, reason = element_matcher.find_unique(ui_elements, desc_spec)
+                    element = (
+                        {**found, "text": anchored_selector.element_text(found)}
+                        if found
+                        else None
+                    )
+                    if reason:
+                        logger.debug(
+                            f"[SensorUpdater] content_desc for {sensor.sensor_id}: {reason}"
+                        )
+                else:
+                    element = next(
+                        (
+                            el
+                            for el in ui_elements
+                            if el.get("resource_id") == sensor.source.element_resource_id
+                        ),
+                        None,
+                    )
                 if not element:
                     # Use DEBUG level - this is expected when screen is off or app isn't on right screen
                     logger.debug(
@@ -323,7 +376,11 @@ class SensorUpdater:
                     # Use fallback value if configured
                     if sensor.extraction_rule.fallback_value:
                         extracted_value = sensor.extraction_rule.fallback_value
+                        used_fallback = True
                     else:
+                        await self._record_failed_read(
+                            sensor, freshness.REASON_NOT_FOUND
+                        )
                         return  # Skip update
 
                 else:
@@ -335,13 +392,29 @@ class SensorUpdater:
                         )
                         if sensor.extraction_rule.fallback_value:
                             extracted_value = sensor.extraction_rule.fallback_value
+                            used_fallback = True
                         else:
+                            await self._record_failed_read(
+                                sensor, freshness.REASON_EMPTY
+                            )
                             return
-
-                    # Apply extraction rules
-                    extracted_value = self.text_extractor.extract(
-                        source_text, sensor.extraction_rule
-                    )
+                    else:
+                        # Apply extraction rules (only to real text; before, an
+                        # empty element overwrote the fallback with extract(""))
+                        (
+                            extracted_value,
+                            used_fallback,
+                        ) = self.text_extractor.extract_outcome(
+                            source_text, sensor.extraction_rule
+                        )
+                        if extracted_value is None or (
+                            isinstance(extracted_value, str)
+                            and not extracted_value.strip()
+                        ):
+                            await self._record_failed_read(
+                                sensor, freshness.REASON_EMPTY
+                            )
+                            return
 
             else:
                 logger.warning(
@@ -349,13 +422,26 @@ class SensorUpdater:
                 )
                 return
 
+            # Tracked sensors (#26): a fallback is a failed read, not published
+            if used_fallback and freshness.is_tracked(sensor):
+                await self._record_failed_read(sensor, freshness.REASON_FALLBACK)
+                return
+
             # Publish to MQTT
+            capture_time = freshness.utcnow()
+            freshness.record_success(sensor, now=capture_time, value=extracted_value)
+            source_time.record_from_label(
+                sensor, ui_elements, snapshot_time or capture_time
+            )
+            if age_labels.uses_link(sensor):  # Only known within a flow run
+                freshness.record_source(sensor, None, None)
             attributes = {
                 "last_updated": datetime.now().isoformat(),
                 "source_element": sensor.source.element_resource_id,
                 "extraction_method": sensor.extraction_rule.method,
                 "device_id": sensor.device_id,
             }
+            attributes.update(freshness.freshness_attributes(sensor))
 
             await self.mqtt_manager.publish_sensor_update(
                 sensor, str(extracted_value), attributes
@@ -363,7 +449,7 @@ class SensorUpdater:
 
             # Update sensor's current_value and last_updated in memory (for API)
             sensor.current_value = str(extracted_value)
-            sensor.last_updated = datetime.now()
+            sensor.last_updated = capture_time
             self.sensor_manager.update_sensor(sensor)
 
             logger.debug(
@@ -374,4 +460,10 @@ class SensorUpdater:
             logger.error(
                 f"[SensorUpdater] Failed to update sensor {sensor.sensor_id}: {e}"
             )
+            try:
+                await self._record_failed_read(
+                    sensor, f"{freshness.REASON_EXTRACTION_ERROR}: {e}"
+                )
+            except Exception as record_err:
+                logger.debug(f"[SensorUpdater] Could not record failure: {record_err}")
             raise

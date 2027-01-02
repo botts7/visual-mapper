@@ -3,9 +3,11 @@ Visual Mapper - Flow Models (Phase 8)
 Advanced sensor collection flows for efficient multi-sensor capture
 """
 
-from typing import Optional, List, Dict, Any, Literal, Tuple
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Optional, Set, List, Dict, Any, Literal, Tuple
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import datetime
+
+from utils import element_matcher, reading_check
 
 
 class FlowStepType(str):
@@ -18,6 +20,7 @@ class FlowStepType(str):
     TEXT = "text"
     KEYEVENT = "keyevent"
     EXECUTE_ACTION = "execute_action"
+    COMPARE_SENSORS = "compare_sensors"  # Hold readings back unless others agree
     CAPTURE_SENSORS = "capture_sensors"
     VALIDATE_SCREEN = "validate_screen"
     GO_HOME = "go_home"
@@ -57,7 +60,13 @@ class FlowStep(BaseModel):
     y: Optional[int] = Field(None, description="Y coordinate for tap")
     element: Optional[Dict[str, Any]] = Field(
         None,
-        description="Element metadata for tap actions (text, resource_id, class, bounds)",
+        description="Element metadata for tap actions (text, content_desc, "
+        "content_desc_pattern, resource_id, class, bounds)",
+    )
+    strict: bool = Field(
+        False,
+        description="Tap only if exactly one element matches, checked again right "
+        "before the tap, and never fall back to coordinates (#27)",
     )
 
     # Swipe
@@ -83,6 +92,10 @@ class FlowStep(BaseModel):
     # Screen validation
     validation_element: Optional[Dict[str, Any]] = Field(
         None, description="Element to verify presence"
+    )
+    validation_elements: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="Several elements that must ALL be present in the same UI dump",
     )
 
     # Conditional
@@ -116,6 +129,23 @@ class FlowStep(BaseModel):
     )
     increment_by: Optional[int] = Field(
         1, description="Amount to increment variable by"
+    )
+
+    # Comparing readings (#27, see utils/reading_check.py)
+    compare_sensor_ids: Optional[List[str]] = Field(
+        None, description="Sensors that must show the same number in this run"
+    )
+    dependent_sensor_ids: Optional[List[str]] = Field(
+        None, description="Sensors to publish only if the compared ones agree"
+    )
+    compare_tolerance: float = Field(
+        0,
+        ge=0,
+        allow_inf_nan=False,
+        description="Allowed difference, for percentages in percentage points",
+    )
+    reread_steps: Optional[List["FlowStep"]] = Field(
+        None, description="Steps that read the compared sensors once more"
     )
 
     # Retry logic
@@ -167,6 +197,12 @@ class FlowStep(BaseModel):
     expected_screen_id: Optional[str] = Field(
         None, description="Screen ID this step should start on (from navigation graph)"
     )
+    target_screen_id: Optional[str] = Field(
+        None,
+        description="Screen a strict tap or go_back must open (from navigation "
+        "graph). The step then also needs to start on expected_screen_id, and the "
+        "flow stops if either is wrong",
+    )
     navigation_required: bool = Field(
         False, description="If true, navigate to expected_screen_id before executing"
     )
@@ -185,6 +221,42 @@ class FlowStep(BaseModel):
     refresh_retry_delay: int = Field(
         2000, ge=500, le=10000, description="Delay in ms between refresh retries"
     )
+
+    @model_validator(mode="after")
+    def _check_element_matching(self):
+        """Refuse a bad pattern or strict tap when saving, not in the car (#27)."""
+        if self.strict:
+            element_matcher.check_strict(self.element)
+        if self.step_type == reading_check.STEP_TYPE:
+            reading_check.check_step(self)
+        if self.target_screen_id:
+            if not (self.expected_screen_id and self.screen_package):
+                raise ValueError(
+                    "target_screen_id needs expected_screen_id and screen_package"
+                )
+            if not (self.step_type == "go_back" or self.strict):
+                raise ValueError("target_screen_id needs a strict tap or go_back")
+        for spec in (
+            self.element,
+            self.validation_element,
+            *(self.validation_elements or []),
+            element_matcher.condition_spec(self.condition),
+        ):
+            element_matcher.check_pattern(
+                element_matcher.get(spec, "content_desc_pattern")
+            )
+        return self
+
+
+# Fields of a flow that change when it runs, not when someone edits it
+RUN_STATE_FIELDS = (
+    "last_executed",
+    "last_success",
+    "last_error",
+    "execution_count",
+    "success_count",
+    "failure_count",
+)
 
 
 class SensorCollectionFlow(BaseModel):
@@ -280,6 +352,11 @@ class SensorCollectionFlow(BaseModel):
     success_count: int = 0
     failure_count: int = 0
 
+    @model_validator(mode="after")
+    def _check_comparisons(self):
+        reading_check.check_flow(self.steps)
+        return self
+
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
@@ -359,6 +436,8 @@ class FlowExecutionResult(BaseModel):
     error_message: Optional[str] = None
     error_hint: Optional[str] = None  # User-friendly troubleshooting hint
     captured_sensors: Dict[str, Any] = {}  # sensor_id -> value
+    # Internal (#27): a step that sent a strict tap must not be retried
+    strict_taps_sent: int = Field(0, exclude=True)
     captured_screenshots: List[Dict[str, Any]] = []  # Screenshots captured during flow
     step_results: List[StepResult] = []  # Per-step results with values
     learned_screens: List[Dict[str, Any]] = (
@@ -366,16 +445,45 @@ class FlowExecutionResult(BaseModel):
     )  # Screens learned during Learn Mode execution
     execution_time_ms: int
     timestamp: datetime = Field(default_factory=datetime.now)
+    # Internal (#26): age labels read in this run
+    age_labels: Optional[Any] = Field(None, exclude=True)
+    # Internal (#26): sensors this run tried to read, also if saving that failed
+    tried_sensors: Set[str] = Field(default_factory=set, exclude=True)
+    # Internal (#27): how often this run's flows read each sensor
+    intervals: Optional[Any] = Field(None, exclude=True)
+    # Internal (#27): sensors left out because their interval was not over
+    not_due: List[str] = Field(default_factory=list, exclude=True)
+    # Internal (#27): and the others that a capture step came to
+    due: List[str] = Field(default_factory=list, exclude=True)
+    # Internal (#27): readings held back until others agree
+    reading_check: Optional[Any] = Field(None, exclude=True)
+    # Internal (#27): inside reread_steps, where the app must not be restarted
+    reading_again: bool = Field(False, exclude=True)
+    # Internal (#27): the apps this run read from. A second reading stays in them
+    apps_read: Set[str] = Field(default_factory=set, exclude=True)
+    # Internal (#27): the phone may be on any screen, so run no more steps
+    stop_flow: bool = Field(False, exclude=True)
+    # Internal: the last launch_app did not reach its screen, so stop the flow
+    launch_failed: bool = Field(False, exclude=True)
 
     # Enhanced tracking (v0.4.0-beta.3.21)
     navigation_failures: List[Dict[str, Any]] = []  # Steps where navigation failed
     bounds_repaired: List[Dict[str, Any]] = []  # Elements with auto-repaired bounds
     partial_success: bool = False  # True if some steps succeeded but flow had issues
 
+    # Set by the scheduler's auto mode
+    execution_method: str = "server"
+    used_fallback: bool = False
+
     # Execution mode flags (set by caller, used by step executors)
     strict_mode: bool = False  # Fail on navigation errors
     repair_mode: bool = False  # Auto-update drifted bounds
     force_execute: bool = False  # Bypass sensor-due-check
+
+    @property
+    def nothing_due(self) -> bool:
+        """No sensor the run came to was due, so it read nothing (#27)."""
+        return self.success and bool(self.not_due) and not self.due
 
 
 class FlowList(BaseModel):

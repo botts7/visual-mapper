@@ -9,8 +9,8 @@
  * v0.0.11: Add moveStep() method for reordering steps
  */
 
-import { showToast } from './toast.js?v=0.4.14';
-import { ensureDeviceUnlocked as sharedEnsureUnlocked } from './device-unlock.js?v=0.4.14';
+import { showToast } from './toast.js?v=0.4.15';
+import { ensureDeviceUnlocked as sharedEnsureUnlocked } from './device-unlock.js?v=0.4.15';
 
 /**
  * Get API base URL for proper routing (supports Home Assistant ingress)
@@ -1521,7 +1521,8 @@ class FlowRecorder {
             const payload = {
                 before_activity: beforeScreen.activity.activity,
                 before_package: beforeScreen.activity.package,
-                before_ui_elements: this.screenshotMetadata?.elements || [],
+                // Not screenshotMetadata: it already shows the screen after the action
+                before_ui_elements: [],
                 after_activity: afterScreen.activity.activity,
                 after_package: afterScreen.activity.package,
                 after_ui_elements: [],  // Will be populated after next screenshot

@@ -11,13 +11,13 @@ to ensure sensors persist across wireless debugging port changes.
 import json
 import uuid
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 from datetime import datetime, timezone
 import logging
 
 from .sensor_models import SensorDefinition, SensorList
 from services.device_identity import get_device_identity_resolver
-from utils.entry_file_store import EntryFileError, EntryFileStore
+from utils.entry_file_store import EntryFileError, EntryFileStore, InvalidEntry
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +205,47 @@ class SensorManager:
                         seen_sensor_ids.add(sensor.sensor_id)
 
         return all_matching_sensors
+
+    def load_device_sensors(
+        self, device_id: str
+    ) -> Tuple[List[SensorDefinition], List[InvalidEntry]]:
+        """
+        A device's sensors and the invalid entries of its sensor file.
+
+        Unlike get_all_sensors, this does not pass off an unreadable file as a
+        device without sensors.
+
+        Raises:
+            EntryFileError: If the device's sensor file cannot be read
+        """
+        loaded = self._store.load(self._get_sensor_file(device_id), device_id)
+
+        # Sensors in other files can be listed under either of the device's IDs
+        resolver = get_device_identity_resolver(str(self.data_dir))
+        sensors = {}
+        for any_id in (device_id, resolver.resolve_any_id(device_id)):
+            for sensor in self.get_all_sensors(any_id):
+                sensors.setdefault(sensor.sensor_id, sensor)
+        return list(sensors.values()), loaded.invalid
+
+    def is_sensor_id_used(self, sensor_id: str) -> bool:
+        """
+        Whether any device has this sensor ID, including in invalid entries.
+
+        For a file that cannot be read, the ID counts as used if the file
+        contains its text.
+        """
+        for sensor_file in self.data_dir.glob("sensors_*.json"):
+            try:
+                if sensor_id in self._store.load(sensor_file, "").ids:
+                    return True
+            except EntryFileError:  # Already logged by the store
+                try:
+                    if sensor_id.encode("utf-8") in sensor_file.read_bytes():
+                        return True
+                except OSError:
+                    return True  # Cannot tell, so do not risk a clash
+        return False
 
     def remap_device_endpoint(
         self, stable_device_id: str, new_device_id: str
