@@ -11,9 +11,10 @@
  * v0.0.17: Pass start-from-current-screen setting to test flow payload
  */
 
-import { showToast } from './toast.js?v=0.4.14';
-import FlowStepManager from './flow-step-manager.js?v=0.4.14';
-import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.14';
+import { showToast } from './toast.js?v=0.4.15';
+import FlowStepManager from './flow-step-manager.js?v=0.4.15';
+import { strictTapHintHtml, strictTapNoteHtml, bindStrictTapHints } from './strict-tap-hint.js?v=0.4.15';
+import { groupStepsByScreen, validateMove, moveStep } from './step-reorganizer.js?v=0.4.15';
 
 function getApiBase() {
     return window.API_BASE || '/api';
@@ -47,12 +48,13 @@ function buildStepResultsHtml(flowSteps, stepResults, result) {
         // Find the step result for this index
         const stepResult = stepResults.find(sr => sr.step_index === index);
 
-        if (index < executedSteps) {
-            statusIcon = '✓';
-            bgColor = '#f0fdf4';
-        } else if (result.failed_step !== null && result.failed_step !== undefined && index === result.failed_step) {
+        // Failed first: a step that failed without stopping the flow also counts as executed
+        if (stepResult?.success === false || (result.failed_step !== null && result.failed_step !== undefined && index === result.failed_step)) {
             statusIcon = '✗';
             bgColor = '#fef2f2';
+        } else if (index < executedSteps) {
+            statusIcon = '✓';
+            bgColor = '#f0fdf4';
         } else {
             statusIcon = '○';
             bgColor = '#f8fafc';
@@ -187,6 +189,7 @@ export async function loadStep(wizard) {
                     <div class="step-review-type">${FlowStepManager.formatStepType(step.step_type)}${issueIcon}</div>
                     <div class="step-review-description">${step.description || FlowStepManager.generateStepDescription(step)}</div>
                     ${FlowStepManager.renderStepDetails(step)}
+                    ${strictTapHintHtml(step)}
                 </div>
                 <div class="step-review-actions">
                     <div class="move-buttons">
@@ -252,6 +255,7 @@ export async function loadStep(wizard) {
         <div class="steps-review-grouped">
             ${groupsHtml}
         </div>
+        ${strictTapNoteHtml(wizard.flowSteps)}
 
         <div id="testResults" class="test-results" style="display: none;">
             <h3>Test Results</h3>
@@ -267,6 +271,8 @@ export async function loadStep(wizard) {
  * Wire up all event handlers for Step 4
  */
 function wireUpStep4Handlers(wizard, container, navIssues) {
+    bindStrictTapHints(container, 'data-original-index', index => wizard.flowSteps[index]);
+
     // Group toggle (expand/collapse)
     container.querySelectorAll('.screen-group-header').forEach(header => {
         header.addEventListener('click', () => {
@@ -539,7 +545,7 @@ export async function testFlow(wizard) {
             stable_device_id: stableDeviceId,
             name: 'Test Flow',
             description: 'Flow test execution',
-            steps: wizard.flowSteps,
+            steps: wizard.getStepsForSaving(),
             update_interval_seconds: 60,
             enabled: false, // Don't enable test flows
             stop_on_error: true,
@@ -588,7 +594,8 @@ export async function testFlow(wizard) {
         if (result.success) {
             testResultsContent.innerHTML = `
                 <div class="test-success">
-                    <h4>✅ Flow Test Passed</h4>
+                    <h4>${result.nothing_due ? '⏭️ Nothing Was Due' : '✅ Flow Test Passed'}</h4>
+                    ${result.nothing_due ? '<p>The sensors were read recently and are not due yet, so nothing was read.</p>' : ''}
                     <p><strong>Executed Steps:</strong> ${executedSteps} / ${wizard.flowSteps.length}</p>
                     <p><strong>Execution Time:</strong> ${executionTime}ms</p>
                     ${stepsHtml}
@@ -604,7 +611,7 @@ export async function testFlow(wizard) {
                     ` : ''}
                 </div>
             `;
-            showToast('Flow test passed!', 'success');
+            showToast(result.nothing_due ? 'The flow ran, but no sensor was due' : 'Flow test passed!', result.nothing_due ? 'info' : 'success');
         } else {
             const failedStep = result.failed_step !== null && result.failed_step !== undefined ? result.failed_step + 1 : 'Unknown';
 

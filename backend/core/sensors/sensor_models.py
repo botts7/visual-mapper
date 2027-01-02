@@ -5,10 +5,16 @@ Version: 0.0.4 (Phase 3)
 Pydantic models for sensor definitions and text extraction.
 """
 
+import re
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .freshness import SensorFreshness
 from datetime import datetime
 from enum import Enum
+
+from utils import element_matcher
+from utils.anchored_selector import AnchoredSelector
 
 
 class ExtractionMethod(str, Enum):
@@ -159,6 +165,19 @@ class SensorSource(BaseModel):
     element_resource_id: Optional[str] = None  # Android resource ID
     custom_bounds: Optional[ElementBounds] = None  # For manual selection
     screen_activity: Optional[str] = None  # Screen activity for context
+    # Read the value inside the container holding an anchor label (#27).
+    # When set, it replaces element matching for this sensor.
+    anchored: Optional[AnchoredSelector] = None
+    # Find the element by its accessibility description, whole and unique (#27).
+    # When set, these replace the other element matching for this sensor.
+    element_content_desc: Optional[str] = None
+    element_content_desc_pattern: Optional[str] = None  # Regex
+
+    @field_validator("element_content_desc_pattern")
+    @classmethod
+    def validate_content_desc_pattern(cls, v):
+        element_matcher.check_pattern(v)
+        return v
 
     @field_validator("custom_bounds", mode="before")
     @classmethod
@@ -293,7 +312,50 @@ class SensorDefinition(BaseModel):
             return "none"
         return v
 
-    # Current State (runtime, not persisted)
+    # Freshness metadata (#26), opt-in. See core/sensors/freshness.py.
+    track_freshness: bool = Field(
+        False,
+        description="Track last attempt, last success and source time separately",
+    )
+    source_time_pattern: Optional[str] = Field(
+        None,
+        description="Regex for the app's age label (whole text), fills source_time",
+    )
+    source_time_sensor: Optional[str] = Field(
+        None,
+        description="Sensor whose age label, read earlier in the same flow run, "
+        "also counts for this one. Instead of source_time_pattern",
+    )
+    freshness: Optional[SensorFreshness] = None
+
+    @field_validator("source_time_sensor")
+    @classmethod
+    def clean_source_time_sensor(cls, v):
+        return (v or "").strip() or None
+
+    @model_validator(mode="after")
+    def check_source_time_sensor(self):
+        if self.source_time_sensor:
+            if self.source_time_pattern:
+                raise ValueError(
+                    "use source_time_pattern or source_time_sensor, not both"
+                )
+            if self.source_time_sensor == self.sensor_id:
+                raise ValueError("source_time_sensor must be another sensor")
+        return self
+
+    @field_validator("source_time_pattern")
+    @classmethod
+    def validate_source_time_pattern(cls, v):
+        if not v or not v.strip():
+            return None
+        try:
+            re.compile(v)
+        except re.error as e:
+            raise ValueError(f"source_time_pattern is not a valid regex: {e}") from e
+        return v
+
+    # Current State (saved with the sensor, so it survives a restart)
     current_value: Optional[str] = None
     last_updated: Optional[datetime] = None
     error_message: Optional[str] = None

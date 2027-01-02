@@ -10,6 +10,7 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, HTTPException, Query, Body
 from pydantic import BaseModel
 
+from core.flows.learned_path import can_replay
 from routes import get_deps
 from ml_components.navigation_models import (
     NavigationGraph,
@@ -430,9 +431,9 @@ async def learn_transition(
     if request.before_package != package:
         logger.warning(f"Package mismatch: {request.before_package} vs {package}")
 
-    success = manager.learn_from_transition(request)
+    learned = manager.learn_from_transition(request)
 
-    if not success:
+    if not learned:
         raise HTTPException(status_code=500, detail="Failed to learn transition")
 
     # Publish to ML training system for Q-table updates
@@ -470,6 +471,8 @@ async def learn_transition(
         # Don't fail the request - ML publishing is optional
 
     return {
+        # False if recovery and Smart Flows will leave this step out
+        "replayable": can_replay(manager.get_graph(request.before_package), learned),
         "success": True,
         "message": "Transition learned successfully",
         "from_activity": request.before_activity,

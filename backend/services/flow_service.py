@@ -13,6 +13,8 @@ from fastapi import HTTPException
 
 from core.flows import SensorCollectionFlow, FlowStep, FlowExecutionResult
 from services.device_identity import get_device_identity_resolver
+from utils.reading_check import contains_comparison
+from utils.strict_tap import contains_strict_tap
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +79,26 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # =========================================================================
     "tap": {
         "name": "Tap",
-        "description": "Tap at specific coordinates",
-        "required": ["x", "y"],
-        "optional": ["duration", "description", "screen_activity", "screen_package"],
+        "description": "Tap at specific coordinates, or on one matched element (strict)",
+        "required": ["x", "y"],  # Not for a strict tap, see _validate_flow_data
+        "optional": [
+            "element",
+            "strict",
+            "duration",
+            "description",
+            "screen_activity",
+            "screen_package",
+        ],
         "fields": {
+            "element": {
+                "type": "object",
+                "description": "Element to tap (content_desc, content_desc_pattern, text, resource_id, class)",
+            },
+            "strict": {
+                "type": "boolean",
+                "description": "Tap only if exactly one element matches, never by coordinates",
+                "default": False,
+            },
             "x": {"type": "integer", "description": "X coordinate"},
             "y": {"type": "integer", "description": "Y coordinate"},
             "duration": {
@@ -177,6 +195,35 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "description": {"type": "string", "description": "Step description"},
         },
     },
+    "compare_sensors": {
+        "name": "Compare Readings",
+        "description": "Publish some sensors only if others show the same number",
+        "required": ["compare_sensor_ids", "dependent_sensor_ids"],
+        "optional": ["compare_tolerance", "reread_steps", "description"],
+        "fields": {
+            "compare_sensor_ids": {
+                "type": "array",
+                "items": "string",
+                "description": "Sensors that must agree in this run",
+            },
+            "dependent_sensor_ids": {
+                "type": "array",
+                "items": "string",
+                "description": "Sensors to hold back until they do",
+            },
+            "compare_tolerance": {
+                "type": "number",
+                "description": "Allowed difference, for percentages in percentage points",
+                "default": 0,
+            },
+            "reread_steps": {
+                "type": "array",
+                "items": "step",
+                "description": "Steps that read the compared sensors once more",
+            },
+            "description": {"type": "string", "description": "Step description"},
+        },
+    },
     "execute_action": {
         "name": "Execute Action",
         "description": "Execute a Home Assistant action",
@@ -198,6 +245,7 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "expected_activity",
             "expected_ui_elements",
             "validation_element",
+            "validation_elements",
             "state_match_threshold",
             "recovery_action",
             "ui_elements_required",
@@ -216,6 +264,11 @@ STEP_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "validation_element": {
                 "type": "object",
                 "description": "Single element to verify presence",
+            },
+            "validation_elements": {
+                "type": "array",
+                "items": "object",
+                "description": "Several elements (text, class, content_desc, content_desc_pattern) that must all be present in the same UI dump",
             },
             "state_match_threshold": {
                 "type": "number",
@@ -541,6 +594,10 @@ class FlowService:
         success = self.flow_manager.delete_flow(device_id, flow_id)
         if not success:
             raise self._change_failed("delete", device_id, flow_id)
+        # The wizard deletes its test flow after each test, so old histories
+        # would pile up. The same flow can still be in another device's file.
+        if all(f.flow_id != flow_id for f in self.flow_manager.get_all_flows()):
+            self.flow_executor.execution_history.delete_history(flow_id)
         return True
 
     def _change_failed(
@@ -681,6 +738,7 @@ class FlowService:
         response = {
             "flow_id": result.flow_id,
             "success": result.success,
+            "nothing_due": getattr(result, "nothing_due", False),
             "executed_steps": result.executed_steps,
             "failed_step": result.failed_step,
             "error_message": result.error_message,
@@ -715,11 +773,16 @@ class FlowService:
         Resolve the actual execution method based on request and flow settings.
 
         Priority:
-        1. Explicit request (if not "auto")
-        2. Flow's execution_method (if not "auto")
-        3. Flow's preferred_executor
-        4. Default to "server"
+        1. "server" if the flow has a strict tap or a comparison: the companion
+           app may not know them (#27), and tap or publish anyway
+        2. Explicit request (if not "auto")
+        3. Flow's execution_method (if not "auto")
+        4. Flow's preferred_executor
+        5. Default to "server"
         """
+        if contains_strict_tap(flow.steps) or contains_comparison(flow.steps):
+            return "server"
+
         # If explicit method requested (not auto), use it
         if requested_method and requested_method != "auto":
             return requested_method
@@ -842,7 +905,10 @@ class FlowService:
                 )
 
             # Check required fields
-            for field in schema.get("required", []):
+            required = schema.get("required", [])
+            if step_type == "tap" and step.get("strict"):
+                required = []  # Finds its element, coordinates are never used
+            for field in required:
                 value = step.get(field)
                 if value is None:
                     raise HTTPException(
@@ -911,20 +977,23 @@ class FlowService:
                                 detail=f"Step {step_num} ({step_type}).{nested_steps_field}: {e.detail}",
                             )
 
-            if step_type == "loop":
-                loop_steps = step.get("loop_steps")
-                if loop_steps:
+            nested_field = {"loop": "loop_steps", "compare_sensors": "reread_steps"}.get(
+                step_type
+            )
+            if nested_field:
+                nested_steps = step.get(nested_field)
+                if nested_steps:
                     nested_flow_data = {
                         "flow_id": "nested",
                         "device_id": "nested",
-                        "steps": loop_steps,
+                        "steps": nested_steps,
                     }
                     try:
                         self._validate_flow_data(nested_flow_data)
                     except HTTPException as e:
                         raise HTTPException(
                             status_code=400,
-                            detail=f"Step {step_num} ({step_type}).loop_steps: {e.detail}",
+                            detail=f"Step {step_num} ({step_type}).{nested_field}: {e.detail}",
                         )
 
         logger.debug(f"Flow validation passed: {len(flow_data.get('steps', []))} steps")
@@ -944,7 +1013,7 @@ class FlowService:
                 "gestures": ["tap", "swipe"],
                 "timing": ["wait"],
                 "input": ["text", "keyevent"],
-                "sensors": ["capture_sensors", "execute_action"],
+                "sensors": ["capture_sensors", "compare_sensors", "execute_action"],
                 "validation": ["validate_screen"],
                 "flow_control": ["conditional", "loop", "break_loop", "continue_loop"],
                 "variables": ["set_variable", "increment"],

@@ -351,7 +351,9 @@ async def get_flow_execution_history(
         return {
             "flow_id": flow_id,
             "device_id": device_id,
-            "history": [asdict(log) for log in history],
+            "history": [
+                {**asdict(log), "nothing_due": log.nothing_due} for log in history
+            ],
         }
     except HTTPException:
         raise
@@ -593,6 +595,7 @@ async def get_flow_execution_status(device_id: str, flow_id: str):
                 last_error = flow_dict.get("last_error")
                 execution_count = flow_dict.get("execution_count", 0)
                 steps = flow_dict.get("steps", [])
+                run_history = getattr(deps.flow_executor, "execution_history", None)
 
                 return {
                     "flow_id": flow_id,
@@ -600,6 +603,11 @@ async def get_flow_execution_status(device_id: str, flow_id: str):
                     # Frontend-expected fields
                     "success": last_success if last_executed else None,
                     "error": last_error,
+                    "nothing_due": bool(
+                        last_success
+                        and run_history
+                        and run_history.last_run_had_nothing_due(flow_id, last_executed)
+                    ),
                     "started_at": last_executed,
                     "duration_ms": flow_dict.get("last_duration_ms"),
                     "executed_steps": len(steps) if last_success else 0,
@@ -1116,6 +1124,7 @@ async def generate_smart_flow(request: dict):
         Generated flow preview with sensors, actions, and steps
     """
     import uuid
+    from core.flows import smart_flow
     from routes.navigation import get_navigation_manager
 
     deps = get_deps()
@@ -1185,7 +1194,12 @@ async def generate_smart_flow(request: dict):
 
         # Get ordered list of screens (home first, then by discovery order)
         home_screen_id = graph.home_screen_id
-        screen_ids = list(graph.screens.keys())
+        screen_ids = [
+            screen_id
+            for screen_id in graph.screens
+            if screen_id == home_screen_id
+            or not smart_flow.is_outdated(graph, screen_id)
+        ]
         if home_screen_id and home_screen_id in screen_ids:
             screen_ids.remove(home_screen_id)
             screen_ids.insert(0, home_screen_id)
@@ -1197,12 +1211,14 @@ async def generate_smart_flow(request: dict):
         if current_screen_id and current_screen_id in graph.screens:
             first_screen_activity = graph.screens[current_screen_id].activity
 
+        restart = smart_flow.needs_restart(graph, current_screen_id)
+
         # Step 1: Launch app with expected first screen info
         steps.append(
             {
-                "step_type": "launch_app",
+                "step_type": "restart_app" if restart else "launch_app",
                 "package": package_name,
-                "description": f"Launch {package_name}",
+                "description": f"{'Restart' if restart else 'Launch'} {package_name}",
                 "screen_activity": first_screen_activity,  # Expected landing screen
                 "expected_activity": first_screen_activity,  # Alias for compatibility
                 "screen_package": package_name,
@@ -1244,69 +1260,18 @@ async def generate_smart_flow(request: dict):
                 logger.debug(
                     f"[API] Smart Flow: Finding path from {current_screen_id[:8] if current_screen_id else 'none'} to {screen_id[:8]} ({activity_name})"
                 )
-                path = nav_manager.find_path(package_name, current_screen_id, screen_id)
+                path = smart_flow.find_path(
+                    nav_manager, package_name, current_screen_id, screen_id
+                )
 
                 if path and path.transitions:
-                    logger.info(
-                        f"[API] Smart Flow: Found path with {len(path.transitions)} transitions to {activity_name}"
-                    )
-                    # Add all navigation steps in the path
-                    for transition in path.transitions:
-                        action = transition.action
-                        target_screen_id = transition.target_screen_id
-                        target_screen = graph.screens.get(target_screen_id)
-                        target_activity = (
-                            target_screen.activity if target_screen else None
-                        )
-                        target_name = (
-                            target_activity.split(".")[-1]
-                            if target_activity
-                            else target_screen_id[:8]
-                        )
-
-                        source_screen = graph.screens.get(transition.source_screen_id)
-                        source_activity = (
-                            source_screen.activity if source_screen else None
-                        )
-
-                        if action.action_type == "tap" and action.x is not None:
-                            logger.info(
-                                f"[API] Smart Flow: Adding tap step ({action.x}, {action.y}) to navigate to {target_name}"
-                            )
-                            steps.append(
-                                {
-                                    "step_type": "tap",
-                                    "x": action.x,
-                                    "y": action.y,
-                                    "description": f"Navigate to {target_name}",
-                                    "expected_screen_id": transition.source_screen_id,
-                                    "screen_activity": source_activity,
-                                    "screen_package": package_name,
-                                    # Disable state validation for navigation taps - the tap IS the navigation
-                                    # If we're on wrong screen, tap still happens (might fail but won't loop)
-                                    "validate_state": False,
-                                    "navigation_required": True,  # Flag this as navigation for recovery
-                                }
-                            )
-                            steps.append(
-                                {
-                                    "step_type": "wait",
-                                    "duration": 1500,  # Slightly longer wait for screen transitions
-                                    "description": f"Wait for {target_name}",
-                                    "screen_activity": target_activity,
-                                    "validate_state": False,  # Don't validate during navigation
-                                }
-                            )
-                            # Update current position after each navigation
-                            current_screen_id = target_screen_id
-                        else:
-                            logger.warning(
-                                f"[API] Smart Flow: Transition to {target_name} has action_type={action.action_type}, x={action.x} - skipping"
-                            )
+                    steps.extend(smart_flow.navigation_steps(graph, path))
                 else:
                     # No path found - skip this screen
                     warnings.append(
-                        f"Skipping {activity_name} - no navigation path from current screen"
+                        f"Skipping {activity_name}: no learned way to open it that can be "
+                        "checked. Teach this app again to add it, and use Set Home on its "
+                        "first screen."
                     )
                     logger.warning(
                         f"[API] Smart Flow: No path from {current_screen_id[:8] if current_screen_id else 'start'} to {screen_id[:8]} ({activity_name})"

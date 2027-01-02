@@ -10,13 +10,35 @@ This module provides persistent storage for flow execution history:
 
 import json
 import logging
+import os
 from pathlib import Path
 from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Iterable
 from dataclasses import dataclass, asdict
 from collections import deque
 
+from utils.atomic_file import write_bytes_atomic
+
 logger = logging.getLogger(__name__)
+
+
+def due_details(
+    not_due: Optional[Iterable[str]],
+    due: Optional[Iterable[str]] = None,
+    skipped: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Step details about sensor intervals (#27). They go in `details` because an
+    older version can't load a history file with fields it doesn't know.
+    """
+    details: Dict[str, Any] = {}
+    if skipped:
+        details["skipped"] = True
+    if not_due:
+        details["not_due"] = sorted(set(not_due))
+    if due:
+        details["due"] = sorted(set(due))
+    return details or None
 
 
 @dataclass
@@ -57,6 +79,16 @@ class FlowExecutionLog:
         if self.steps is None:
             self.steps = []
 
+    @property
+    def nothing_due(self) -> bool:
+        """No sensor the run came to was due, so it read nothing (#27)."""
+        details = [step.details or {} for step in self.steps]
+        return (
+            self.success
+            and any(d.get("not_due") for d in details)
+            and not any(d.get("due") for d in details)
+        )
+
 
 class FlowExecutionHistory:
     """
@@ -64,17 +96,20 @@ class FlowExecutionHistory:
 
     Storage Strategy:
     - In-memory cache for recent executions (last 100 per flow)
-    - JSON file storage for persistence
-    - Automatic cleanup of old logs (keep last 1000 per flow)
+    - The same executions in a JSON file per flow, for after a restart
     """
 
-    def __init__(self, storage_dir: str = "data/flow-history"):
-        self.storage_dir = Path(storage_dir)
+    def __init__(self, storage_dir: Optional[str] = None):
+        # Only DATA_DIR outlives the container of the Home Assistant app
+        self.storage_dir = Path(
+            storage_dir or Path(os.getenv("DATA_DIR", "./data")) / "flow-history"
+        )
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
         # In-memory cache: flow_id -> deque of FlowExecutionLog
         self._cache: Dict[str, deque] = {}
         self._cache_size = 100  # Keep last 100 executions per flow in memory
+        self._deleted_at: Dict[str, str] = {}
 
         # Load existing history from disk
         self._load_all_history()
@@ -92,37 +127,40 @@ class FlowExecutionHistory:
     def _load_all_history(self):
         """Load all existing flow history files into cache"""
         for history_file in self.storage_dir.glob("*.json"):
-            try:
-                flow_id = history_file.stem.replace("_", ":")  # Reverse sanitization
-                self._load_history(flow_id)
-            except Exception as e:
-                logger.warning(
-                    f"[FlowExecutionHistory] Failed to load {history_file}: {e}"
-                )
+            executions = self._read_file(history_file)
+            if executions:
+                # The file name can't be turned back into the ID: "_" may have
+                # been "_", ":" or "/"
+                self._cache[executions[-1].flow_id] = executions
 
     def _load_history(self, flow_id: str):
         """Load history for a specific flow from disk"""
-        history_file = self._get_history_file(flow_id)
-        if not history_file.exists():
-            self._cache[flow_id] = deque(maxlen=self._cache_size)
-            return
+        self._cache[flow_id] = self._read_file(self._get_history_file(flow_id))
 
+    def _read_file(self, history_file: Path) -> deque:
+        """The most recent executions in a history file"""
+        executions = deque(maxlen=self._cache_size)
         try:
-            with open(history_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                executions = [self._dict_to_log(log_dict) for log_dict in data]
-                # Keep only recent executions in cache
-                self._cache[flow_id] = deque(
-                    executions[-self._cache_size :], maxlen=self._cache_size
-                )
-                logger.debug(
-                    f"[FlowExecutionHistory] Loaded {len(executions)} executions for {flow_id}"
-                )
+            data = json.loads(history_file.read_text(encoding="utf-8"))
+            executions.extend([self._dict_to_log(log_dict) for log_dict in data])
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.error(f"[FlowExecutionHistory] Failed to read {history_file}: {e}")
         except Exception as e:
+            # The next run would replace the file, so keep what is in it
+            aside = history_file.with_name(f"{history_file.name}.unreadable")
             logger.error(
-                f"[FlowExecutionHistory] Failed to load history for {flow_id}: {e}"
+                f"[FlowExecutionHistory] Failed to load {history_file}, "
+                f"keeping it as {aside.name}: {e}"
             )
-            self._cache[flow_id] = deque(maxlen=self._cache_size)
+            try:
+                history_file.replace(aside)
+            except OSError as move_error:
+                logger.error(
+                    f"[FlowExecutionHistory] Failed to keep {history_file}: {move_error}"
+                )
+        return executions
 
     def _dict_to_log(self, log_dict: Dict) -> FlowExecutionLog:
         """Convert dict to FlowExecutionLog"""
@@ -149,11 +187,7 @@ class FlowExecutionHistory:
             # Convert all logs to dicts
             logs = [self._log_to_dict(log) for log in self._cache[flow_id]]
 
-            # Keep only last 1000 executions in file storage
-            logs = logs[-1000:]
-
-            with open(history_file, "w", encoding="utf-8") as f:
-                json.dump(logs, f, indent=2)
+            write_bytes_atomic(history_file, json.dumps(logs, indent=2).encode("utf-8"))
 
             logger.debug(
                 f"[FlowExecutionHistory] Saved {len(logs)} executions for {flow_id}"
@@ -166,10 +200,12 @@ class FlowExecutionHistory:
     def add_execution(self, log: FlowExecutionLog):
         """Add a new execution log"""
         flow_id = log.flow_id
+        if log.started_at <= self._deleted_at.get(flow_id, ""):
+            return  # The flow was deleted during this run
 
-        # Initialize cache if needed
+        # Saving replaces the file, so start from what is in it
         if flow_id not in self._cache:
-            self._cache[flow_id] = deque(maxlen=self._cache_size)
+            self._load_history(flow_id)
 
         # Add to cache
         self._cache[flow_id].append(log)
@@ -181,6 +217,17 @@ class FlowExecutionHistory:
             f"[FlowExecutionHistory] Logged execution {log.execution_id}: "
             f"{'SUCCESS' if log.success else 'FAILED'} ({log.executed_steps}/{log.total_steps} steps, {log.duration_ms}ms)"
         )
+
+    def delete_history(self, flow_id: str):
+        """Forget the executions of a deleted flow"""
+        self._deleted_at[flow_id] = datetime.now().isoformat()
+        self._cache.pop(flow_id, None)
+        try:
+            self._get_history_file(flow_id).unlink(missing_ok=True)
+        except OSError as e:
+            logger.error(
+                f"[FlowExecutionHistory] Failed to delete history for {flow_id}: {e}"
+            )
 
     def get_history(self, flow_id: str, limit: int = 50) -> List[FlowExecutionLog]:
         """Get execution history for a flow"""
@@ -203,6 +250,23 @@ class FlowExecutionHistory:
             return None
 
         return self._cache[flow_id][-1]
+
+    def last_run_had_nothing_due(self, flow_id: str, last_executed) -> bool:
+        """
+        Whether the run that ended at `last_executed` (aware) had nothing due.
+        Combined runs are not in the history, so its latest entry may be older.
+        """
+        log = self.get_latest_execution(flow_id)
+        if not log or not log.nothing_due or not last_executed:
+            return False
+        try:  # The history has local times without an offset
+            start, end = (
+                datetime.fromisoformat(t).astimezone()
+                for t in (log.started_at, log.completed_at)
+            )
+            return start <= last_executed <= end
+        except (TypeError, ValueError):
+            return False
 
     def get_execution(
         self, flow_id: str, execution_id: str

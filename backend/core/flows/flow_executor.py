@@ -5,11 +5,12 @@ Unified execution engine for sensor collection flows
 
 import logging
 import asyncio
+import dataclasses
 import time
 import uuid
 import os
 from pathlib import Path
-from typing import Dict, Any, Optional, TYPE_CHECKING
+from typing import Dict, Any, List, Optional, TYPE_CHECKING
 from datetime import datetime, timezone
 from PIL import Image
 import io
@@ -25,11 +26,21 @@ from .flow_models import (
     StepResult,
 )
 from utils.element_finder import SmartElementFinder, ElementMatch
+from utils import anchored_selector, element_matcher, reading_check, strict_tap
+from utils.resource_id import app_package
 from utils.device_security import DeviceSecurityManager, LockStrategy
 from utils.error_handler import classify_error, get_error_with_hint
-from .flow_execution_history import FlowExecutionHistory, FlowExecutionLog, FlowStepLog
+from . import learned_path, page_skip, sensor_due
+from .flow_execution_history import (
+    FlowExecutionHistory,
+    FlowExecutionLog,
+    FlowStepLog,
+    due_details,
+)
 from core.navigation_manager import NavigationManager
-from ml_components.navigation_models import compute_screen_id, extract_ui_landmarks
+from ml_components.navigation_models import TransitionAction
+from core.sensors import age_labels, freshness, source_time
+from services.sensor_publish import sensor_attributes
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +99,7 @@ class FlowExecutor:
 
         # Step type to handler mapping
         self.step_handlers = {
-            FlowStepType.LAUNCH_APP: self._execute_launch_app,
+            FlowStepType.LAUNCH_APP: self._execute_guarded_launch_app,
             FlowStepType.WAIT: self._execute_wait,
             FlowStepType.TAP: self._execute_tap,
             FlowStepType.SWIPE: self._execute_swipe,
@@ -115,6 +126,7 @@ class FlowExecutor:
             FlowStepType.CONTINUE_LOOP: self._execute_continue_loop,
             # Action execution
             FlowStepType.EXECUTE_ACTION: self._execute_action,
+            FlowStepType.COMPARE_SENSORS: self._execute_compare_sensors,
         }
 
         # Variable context for flow execution (Phase 9)
@@ -146,7 +158,9 @@ class FlowExecutor:
             hint_info = get_error_with_hint(error_type, error_message)
             result.error_hint = hint_info.get("hint", "")
 
-    def _analyze_skippable_steps(self, flow: SensorCollectionFlow) -> set[int]:
+    def _analyze_skippable_steps(
+        self, flow: SensorCollectionFlow, intervals=None
+    ) -> set[int]:
         """
         Pre-analyze flow to determine which steps can be skipped based on sensor intervals.
 
@@ -155,14 +169,20 @@ class FlowExecutor:
         Logic:
         - Find each capture_sensors step
         - Check if ALL sensors in that step can be skipped (not due for update)
-        - If yes, also mark preceding navigation steps (tap, swipe) as skippable
-          (up to the previous capture_sensors or launch_app step)
+        - Also mark the steps that only lead to those pages, see page_skip
         """
-        skippable_steps = set()
+        if strict_tap.contains_strict_tap(flow.steps):
+            # A strict tap (#27) is there for its effect, and needs the steps
+            # that lead to its screen. Skipping any would report false success.
+            return set()
+        if reading_check.contains_comparison(flow.steps):
+            # Only readings from the same run can be compared (#27)
+            return set()
         device_id = flow.device_id
+        intervals = intervals or sensor_due.RunIntervals([flow])
+        needed_labels = self._needed_age_labels(device_id, flow.steps, intervals)
 
-        # Navigation step types that can be skipped if their target capture is skippable
-        nav_step_types = {"tap", "swipe", "wait"}
+        idle_steps = set()
 
         # Find all capture_sensors steps and check if they can be skipped
         for i, step in enumerate(flow.steps):
@@ -179,35 +199,23 @@ class FlowExecutor:
                 if not sensor:
                     sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
 
-                needs_update, _ = self._sensor_needs_update(sensor, device_id)
-                if needs_update:
+                needs_update, _ = self._sensor_needs_update(
+                    sensor, device_id, sensor_id, intervals
+                )
+                if needs_update or sensor_id in needed_labels:
                     all_skippable = False
                     break
 
             if not all_skippable:
                 continue
 
-            # This capture_sensors step can be skipped
-            skippable_steps.add(i)
+            idle_steps.add(i)
 
-            # Walk backwards to find navigation steps leading to this capture
-            # Stop at: another capture_sensors, launch_app, restart_app, or start of flow
-            j = i - 1
-            while j >= 0:
-                prev_step = flow.steps[j]
-                prev_type = prev_step.step_type
-
-                # Stop at boundary steps
-                if prev_type in {"capture_sensors", "launch_app", "restart_app", "go_home"}:
-                    break
-
-                # Mark navigation steps as skippable
-                if prev_type in nav_step_types:
-                    skippable_steps.add(j)
-
-                j -= 1
-
-        return skippable_steps
+        return page_skip.steps_to_skip(
+            flow.steps,
+            idle_steps,
+            resets_app=not getattr(flow, "start_from_current_screen", False),
+        )
 
     def _calculate_dynamic_timeout(self, flow: SensorCollectionFlow) -> int:
         """
@@ -224,11 +232,16 @@ class FlowExecutor:
         The returned value is the MINIMUM recommended timeout.
         If flow.flow_timeout is higher, we use the configured value.
         """
+        return self._estimate_run_seconds(flow.steps)
+
+    @staticmethod
+    def _estimate_run_seconds(steps) -> int:
+        """See _calculate_dynamic_timeout()."""
         base_timeout = 30
         nav_time = 0
         capture_time = 0
 
-        for step in flow.steps:
+        for step in steps:
             step_type = step.step_type
             if step_type in {"tap", "swipe", "wait", "go_back", "go_home"}:
                 nav_time += 2
@@ -239,6 +252,8 @@ class FlowExecutor:
                     capture_time += len(step.sensor_ids) * 1
             elif step_type in {"launch_app", "restart_app"}:
                 nav_time += 5  # App launch takes longer
+            elif step_type == "compare_sensors":
+                nav_time += 5 * len(step.reread_steps or [])
             else:
                 nav_time += 1  # Other steps
 
@@ -424,45 +439,44 @@ class FlowExecutor:
             "reason": "unlock_failed"
         }
 
-    def _sensor_needs_update(self, sensor, device_id: str) -> tuple[bool, float]:
+    def _needed_age_labels(
+        self, device_id: str, steps, intervals, check=None
+    ) -> set:
         """
-        Check if a sensor needs to be updated based on its individual update_interval_seconds.
+        Sensors to read because one that is due links to their age label (#26).
 
-        Returns:
-            tuple: (needs_update: bool, seconds_until_next: float)
-                   If needs_update is False, seconds_until_next shows when it will need updating
+        A sensor that becomes due while the flow runs counts too. It is read when
+        its page comes up, and by then the label may be gone.
         """
-        if not sensor:
-            return True, 0  # If sensor not found, try to capture anyway
-
-        # If no last_updated, sensor has never been captured - needs update
-        if not sensor.last_updated:
-            return True, 0
-
-        # Calculate time since last update (use naive UTC for consistency)
-        now = datetime.utcnow()
-        last_updated = sensor.last_updated
-
-        # Handle string datetime (from JSON deserialization)
-        if isinstance(last_updated, str):
+        needed = set()
+        run_seconds = self._estimate_run_seconds(steps)
+        for sensor_id in reading_check.captured_ids(steps):
             try:
-                last_updated = datetime.fromisoformat(last_updated.replace('Z', '+00:00'))
-            except ValueError:
-                return True, 0  # Can't parse, needs update
+                sensor = self.sensor_manager.get_sensor(
+                    device_id, sensor_id
+                ) or self._find_sensor_by_stable_id(device_id, sensor_id)
+            except Exception as e:  # The capture step reports it
+                logger.debug(f"  Could not look up sensor {sensor_id}: {e}")
+                continue
+            if age_labels.uses_link(sensor) and (
+                self._sensor_needs_update(sensor, device_id, sensor_id, intervals)[1]
+                <= run_seconds
+                or (check and check.involves(sensor_id))
+            ):
+                needed.add(sensor.source_time_sensor)
+        return needed
 
-        # Ensure both are naive for comparison (strip timezone if present)
-        if hasattr(last_updated, 'tzinfo') and last_updated.tzinfo is not None:
-            last_updated = last_updated.replace(tzinfo=None)
-
-        elapsed_seconds = (now - last_updated).total_seconds()
-        interval = sensor.update_interval_seconds
-
-        if elapsed_seconds >= interval:
-            return True, 0  # Interval elapsed, needs update
-
-        # Doesn't need update yet
-        seconds_until_next = interval - elapsed_seconds
-        return False, seconds_until_next
+    def _sensor_needs_update(
+        self, sensor, device_id: str, sensor_id: str = "", intervals=None
+    ) -> tuple[bool, float]:
+        """
+        (needs_update, seconds until it does), see sensor_due. A sensor can also
+        become due during a long run.
+        """
+        seconds = sensor_due.seconds_until_due(sensor)
+        if seconds <= 0 or (intervals and intervals.is_due(sensor_id, sensor)):
+            return True, 0
+        return False, seconds
 
     async def execute_flow(
         self,
@@ -516,6 +530,14 @@ class FlowExecutor:
             repair_mode=repair_mode,
             force_execute=force_execute,
         )
+        result.reading_check = reading_check.ReadingCheck.for_steps(flow.steps)
+        result.intervals = sensor_due.RunIntervals([flow])
+        result.age_labels = age_labels.AgeLabels(
+            self._needed_age_labels(
+                flow.device_id, flow.steps, result.intervals, result.reading_check
+            )
+        )
+        planned_reads = self._plan_reads(flow.device_id, flow.steps, result)
 
         # Track learned screens if learn_mode is enabled
         learned_screens = []
@@ -557,7 +579,7 @@ class FlowExecutor:
             skippable_steps = set()
             logger.info(f"[FlowExecutor] Force execute: ALL steps will run (ignoring sensor intervals)")
         else:
-            skippable_steps = self._analyze_skippable_steps(flow)
+            skippable_steps = self._analyze_skippable_steps(flow, result.intervals)
             if skippable_steps:
                 logger.info(f"[FlowExecutor] Page-skip optimization: {len(skippable_steps)} steps can be skipped (sensors not due)")
 
@@ -667,12 +689,22 @@ class FlowExecutor:
                         f"[FlowExecutor] First expected screen: {first_expected_activity.split('/')[-1] if '/' in first_expected_activity else first_expected_activity}"
                     )
                 init_success = await self._ensure_known_starting_point(
-                    flow.device_id, target_package, first_expected_activity
+                    flow.device_id, target_package, first_expected_activity, result
                 )
                 if not init_success:
-                    logger.warning(
-                        "[FlowExecutor] Failed to initialize starting point, continuing anyway..."
-                    )
+                    # Steps must not run on another app's screen. A screen that is
+                    # wrong inside the app is left to the step checks.
+                    current = await self.adb_bridge.get_current_activity(flow.device_id)
+                    if result.launch_failed and target_package not in (current or ""):
+                        self._set_error_with_hint(
+                            result, f"Launch failed: could not open {target_package}"
+                        )
+                        result.failed_step = 0
+                    else:
+                        result.launch_failed = False
+                        logger.warning(
+                            "[FlowExecutor] Failed to initialize starting point, continuing anyway..."
+                        )
             else:
                 logger.debug(
                     "[FlowExecutor] No target package found, skipping initialization"
@@ -695,6 +727,9 @@ class FlowExecutor:
 
             # Execute steps sequentially
             for i, step in enumerate(flow.steps):
+                if result.launch_failed:  # The app did not open
+                    break
+
                 # Timeout check
                 elapsed = time.time() - start_time
                 if elapsed > effective_timeout:
@@ -710,6 +745,20 @@ class FlowExecutor:
                     step_desc = step.description or f"Step {i+1}: {step.step_type}"
                     logger.info(f"  [Skip] {step_desc} (sensors not due for update)")
                     result.executed_steps += 1  # Count as executed (skipped successfully)
+                    result.not_due.extend(step.sensor_ids or [])
+                    now = datetime.now().isoformat()
+                    execution_log.steps.append(
+                        FlowStepLog(
+                            step_index=i,
+                            step_type=step.step_type,
+                            description=step_desc,
+                            started_at=now,
+                            completed_at=now,
+                            success=True,
+                            duration_ms=0,
+                            details=due_details(step.sensor_ids, skipped=True),
+                        )
+                    )
                     continue
 
                 # Log step execution
@@ -728,6 +777,8 @@ class FlowExecutor:
 
                 # Track sensors captured before this step (to find new ones)
                 sensors_before = set(result.captured_sensors.keys())
+                not_due_before = len(result.not_due)
+                due_before = len(result.due)
 
                 # If a tap leads to a different screen, set expected_activity to help navigation
                 if step.step_type == FlowStepType.TAP and not step.expected_activity:
@@ -748,9 +799,13 @@ class FlowExecutor:
 
                 # Execute step with retry
                 try:
+                    check = result.reading_check
+                    failures_before = check.failures if check else 0
                     success = await self._execute_step_with_retry(
                         flow.device_id, step, result
                     )
+                    if check and check.failures > failures_before:
+                        success = False  # Also when it ran inside a conditional
 
                     step_log.success = success
 
@@ -785,37 +840,54 @@ class FlowExecutor:
                                 "executed" if success else "failed"
                             )
 
+                    elif step.step_type == FlowStepType.COMPARE_SENSORS and check:
+                        step_result.details["comparison"] = check.message
+
                     result.step_results.append(step_result)
 
                     if not success:
                         step_log.error = f"Step failed: {step.step_type}"
                         step_result.error_message = f"Step failed: {step.step_type}"
-                        result.failed_step = i
+                        if result.failed_step is None:  # Matches error_message
+                            result.failed_step = i
                         if not result.error_message:
                             self._set_error_with_hint(
                                 result, f"Step {i+1} failed: {step.step_type}"
                             )
                         logger.warning(f"  Step {i+1} failed: {step.step_type}")
 
-                        if flow.stop_on_error:
-                            logger.info(f"  Stopping flow (stop_on_error=True)")
-                            # Complete step log
-                            step_log.completed_at = datetime.now().isoformat()
-                            step_log.duration_ms = int(
-                                (time.time() - step_start) * 1000
+                        # After a failed strict tap (#27) the next steps may be
+                        # on the wrong screen, so stop there as well.
+                        if (
+                            flow.stop_on_error
+                            or result.stop_flow
+                            or strict_tap.contains_strict_tap([step])
+                        ):
+                            logger.info(
+                                f"  Stopping flow (stop_on_error={flow.stop_on_error})"
                             )
-                            execution_log.steps.append(step_log)
                             break
+
+                    # The next steps would act on the wrong screen, so this stops
+                    # the flow without stop_on_error, also from a nested launch.
+                    if result.launch_failed:
+                        logger.warning("  Stopping flow: app launch failed")
+                        step_log.success = step_result.success = False
+                        if result.failed_step is None:
+                            result.failed_step = i
+                        if not result.error_message:
+                            self._set_error_with_hint(
+                                result, f"Step {i+1} failed: app launch failed"
+                            )
+                        break
 
                     result.executed_steps += 1
 
+                    if step.step_type in page_skip.RESETS:
+                        navigation_depth = 0
+
                     # Track navigation depth for backtrack (count screen-changing taps)
-                    if (
-                        flow.backtrack_after
-                        and step.step_type == FlowStepType.TAP
-                        and success
-                        and activity_before_step
-                    ):
+                    if success and activity_before_step:
                         try:
                             activity_after_step = (
                                 await self.adb_bridge.get_current_activity(
@@ -826,7 +898,8 @@ class FlowExecutor:
                                 activity_after_step
                                 and activity_after_step != activity_before_step
                             ):
-                                # Screen changed - increment navigation depth
+                                if not navigation_depth:
+                                    starting_activity = activity_before_step
                                 navigation_depth += 1
                                 logger.debug(
                                     f"  [Backtrack] Navigation depth now: {navigation_depth}"
@@ -895,12 +968,30 @@ class FlowExecutor:
 
                 finally:
                     # Complete step log
+                    step_log.details = due_details(
+                        result.not_due[not_due_before:],
+                        result.due[due_before:],
+                    )
                     step_log.completed_at = datetime.now().isoformat()
                     step_log.duration_ms = int((time.time() - step_start) * 1000)
                     execution_log.steps.append(step_log)
 
-            # Mark success if all steps executed
-            result.success = result.executed_steps == len(flow.steps)
+            unchecked = await self._reject_unchecked_readings(result)
+            if unchecked and result.failed_step is None:
+                result.failed_step = next(
+                    i
+                    for i, step in enumerate(flow.steps)
+                    if reading_check.contains_comparison([step])
+                )
+                result.error_message = result.error_message or (
+                    f"Not published, no comparison ran: {', '.join(unchecked)}"
+                )
+
+            # A step that failed without stopping the flow counts as executed, but
+            # the flow is then only a partial success
+            ran_to_end = result.executed_steps == len(flow.steps)
+            result.success = ran_to_end and result.failed_step is None
+            result.partial_success = ran_to_end and not result.success
 
             # Update flow metadata
             flow.last_executed = datetime.now(timezone.utc)
@@ -913,14 +1004,30 @@ class FlowExecutor:
                 logger.info(
                     f"[FlowExecutor] Flow {flow.flow_id} completed successfully"
                 )
+            else:
+                flow.failure_count += 1
+                flow.last_success = False
+                flow.last_error = result.error_message
+                logger.error(
+                    f"[FlowExecutor] Flow {flow.flow_id} failed: {result.error_message}"
+                )
 
+            if ran_to_end:
                 # Backtrack: Navigate back to starting screen for faster next run
                 if flow.backtrack_after and navigation_depth > 0:
                     logger.info(
-                        f"  [Backtrack] Navigating back {navigation_depth} screen(s) to starting position"
+                        f"  [Backtrack] Navigating back up to {navigation_depth} screen(s) to starting position"
                     )
                     try:
                         for back_step in range(navigation_depth):
+                            # The flow may have gone back itself
+                            await asyncio.sleep(0.3)
+                            if starting_activity == (
+                                await self.adb_bridge.get_current_activity(
+                                    flow.device_id
+                                )
+                            ):
+                                break
                             await self.adb_bridge.keyevent(
                                 flow.device_id, "KEYCODE_BACK"
                             )
@@ -946,16 +1053,9 @@ class FlowExecutor:
                         logger.warning(f"  [Backtrack] Failed to navigate back: {e}")
                 elif flow.backtrack_after:
                     logger.debug(f"  [Backtrack] No navigation to backtrack (depth=0)")
-            else:
-                flow.failure_count += 1
-                flow.last_success = False
-                flow.last_error = result.error_message
-                logger.error(
-                    f"[FlowExecutor] Flow {flow.flow_id} failed: {result.error_message}"
-                )
 
             # Save updated flow state
-            self.flow_manager.update_flow(flow)
+            self.flow_manager.save_run_state(flow)
 
         except Exception as e:
             result.success = False
@@ -965,8 +1065,12 @@ class FlowExecutor:
             )
 
         finally:
-            # Auto-sleep screen ONLY if flow was successful (don't sleep if failed - user might be using it!)
-            if flow.auto_sleep_after and result.success:
+            # Also after an error or when the flow is cancelled
+            await self._reject_unchecked_readings(result)
+            await self._record_not_reached(flow.device_id, planned_reads, result)
+
+            # Auto-sleep screen ONLY if the flow ran to the end (don't sleep if it stopped - user might be using it!)
+            if flow.auto_sleep_after and (result.success or result.partial_success):
                 # Check if wizard is active on this device - skip sleep if so
                 # NOTE: Device may have multiple IDs (USB serial vs WiFi IP) - check all
                 try:
@@ -1111,6 +1215,12 @@ class FlowExecutor:
             f"{len(group.flows)} flows, app={group.app_package}, "
             f"savings={group.estimated_savings_seconds:.1f}s"
         )
+        all_steps = [step for flow in group.flows for step in flow.steps]
+        result.intervals = sensor_due.RunIntervals(group.flows)
+        result.age_labels = age_labels.AgeLabels(
+            self._needed_age_labels(device_id, all_steps, result.intervals)
+        )
+        planned_reads = self._plan_reads(device_id, all_steps, result)
 
         try:
             # Auto-wake screen
@@ -1137,79 +1247,45 @@ class FlowExecutor:
                 f"(from {sum(len(f.steps) for f in group.flows)} original steps)"
             )
 
-            # Execute consolidated steps
-            all_captured_sensors = {}
-            step_results = []
+            # Values from an earlier run must not be reused
+            self._session_captured_sensors = {}
+            stop_on_error = any(flow.stop_on_error for flow in group.flows)
 
             for i, step in enumerate(consolidated_steps):
-                step_start = time.time()
                 step_desc = step.description or step.step_type
-
                 logger.debug(f"  [Consolidated] Step {i+1}: {step_desc}")
 
+                error = None
                 try:
-                    # Get the handler for this step type
-                    handler = self.step_handlers.get(step.step_type)
-                    if not handler:
-                        logger.warning(
-                            f"  [Consolidated] Unknown step type: {step.step_type}"
-                        )
-                        continue
+                    if not await self._execute_single_step(device_id, step, result):
+                        error = f"Step {i+1} failed: {step.step_type}"
+                except LoopControlSignal as e:
+                    error = f"Step {i+1} failed: {e}"
 
-                    # Execute step (use primary flow's device_id)
-                    step_success, step_details = await handler(
-                        device_id, step, primary_flow
+                result.step_results.append(
+                    StepResult(
+                        step_index=i,
+                        step_type=step.step_type,
+                        description=step_desc,
+                        success=error is None,
+                        error_message=error,
                     )
+                )
 
-                    if step_success:
-                        result.executed_steps += 1
+                if error:
+                    logger.warning(f"  [Consolidated] {error}")
+                    if result.failed_step is None:
+                        result.failed_step = i
+                        result.error_message = error
+                    # Later steps would act on the wrong screen
+                    if result.launch_failed or stop_on_error:
+                        break
+                result.executed_steps += 1
 
-                        # Collect sensor captures
-                        if (
-                            step.step_type == "capture_sensors"
-                            and step_details
-                            and "captures" in step_details
-                        ):
-                            all_captured_sensors.update(step_details["captures"])
-
-                        step_results.append(
-                            StepResult(
-                                step_index=i,
-                                step_type=step.step_type,
-                                description=step_desc,
-                                success=True,
-                                details=step_details or {},
-                            )
-                        )
-                    else:
-                        error_msg = step_details.get("error", "Step failed") if step_details else "Step failed"
-                        step_results.append(
-                            StepResult(
-                                step_index=i,
-                                step_type=step.step_type,
-                                description=step_desc,
-                                success=False,
-                                error_message=error_msg,
-                            )
-                        )
-                        logger.warning(f"  [Consolidated] Step {i+1} failed: {error_msg}")
-
-                except Exception as e:
-                    logger.error(f"  [Consolidated] Step {i+1} error: {e}")
-                    step_results.append(
-                        StepResult(
-                            step_index=i,
-                            step_type=step.step_type,
-                            description=step_desc,
-                            success=False,
-                            error_message=str(e),
-                        )
-                    )
-
-            # Mark success if we captured at least some sensors
-            result.captured_sensors = all_captured_sensors
-            result.step_results = step_results
-            result.success = len(all_captured_sensors) > 0
+            # Same rules as a single flow
+            ran_to_end = result.executed_steps == len(consolidated_steps)
+            result.success = ran_to_end and result.failed_step is None
+            result.partial_success = ran_to_end and not result.success
 
             # Update each flow's metadata
             for flow in group.flows:
@@ -1223,12 +1299,12 @@ class FlowExecutor:
                     flow.failure_count += 1
                     flow.last_success = False
                     flow.last_error = result.error_message
-                self.flow_manager.update_flow(flow)
+                self.flow_manager.save_run_state(flow)
 
             logger.info(
                 f"[FlowExecutor] Consolidated execution completed: "
                 f"{result.executed_steps}/{len(consolidated_steps)} steps, "
-                f"{len(all_captured_sensors)} sensors captured"
+                f"{len(result.captured_sensors)} sensors captured"
             )
 
         except Exception as e:
@@ -1237,6 +1313,9 @@ class FlowExecutor:
             logger.error(
                 f"[FlowExecutor] Consolidated execution error: {e}", exc_info=True
             )
+
+        finally:
+            await self._record_not_reached(device_id, planned_reads, result)
 
         result.execution_time_ms = int((time.time() - start_time) * 1000)
         return result
@@ -1370,9 +1449,15 @@ class FlowExecutor:
             True if step succeeded, False otherwise
         """
         max_attempts = step.max_retries if step.retry_on_failure else 1
+        # A strict tap is sent at most once, also when it is inside a retried
+        # conditional or loop (#27)
+        strict_taps_before = result.strict_taps_sent
+        check = result.reading_check
+        failures_before = check.failures if check else 0
 
         for attempt in range(max_attempts):
             try:
+                result.launch_failed = False  # A retry gets a fresh start
                 # Phase 8: State validation before step execution
                 # Skip validation for certain steps:
                 # - launch/restart: app just needs to be open
@@ -1383,6 +1468,7 @@ class FlowExecutor:
                     "go_home",
                     "go_back",
                     "capture_sensors",
+                    "compare_sensors",  # Does not use the screen itself
                 }
                 # Normalize step_type for comparison (lowercase, stripped)
                 normalized_step_type = (
@@ -1454,6 +1540,12 @@ class FlowExecutor:
                 if success:
                     return True
 
+                if result.stop_flow or (check and check.failures > failures_before):
+                    return False  # A comparison is settled, so don't repeat (#27)
+                if result.strict_taps_sent > strict_taps_before:
+                    logger.warning("  Not retrying: a strict tap was already sent")
+                    return False
+
                 # Retry if more attempts available
                 if attempt < max_attempts - 1:
                     logger.info(
@@ -1463,7 +1555,11 @@ class FlowExecutor:
 
             except Exception as e:
                 logger.error(f"  Step execution error: {e}", exc_info=True)
-                if attempt == max_attempts - 1:
+                if (
+                    attempt == max_attempts - 1
+                    or result.stop_flow
+                    or result.strict_taps_sent > strict_taps_before
+                ):
                     result.error_message = str(e)
                     return False
                 else:
@@ -1478,6 +1574,11 @@ class FlowExecutor:
     # Step Handlers
     # ============================================================================
 
+    @staticmethod
+    def _spec_resource_id(spec: Dict[str, Any]) -> Optional[str]:
+        """Resource id of a saved element. The web UI saves it under either key."""
+        return spec.get("resource_id") or spec.get("resource-id")
+
     async def _extract_timestamp_text(
         self, device_id: str, timestamp_element: Dict[str, Any]
     ) -> Optional[str]:
@@ -1486,43 +1587,50 @@ class FlowExecutor:
 
         Args:
             device_id: Device ID
-            timestamp_element: Element config with bounds, text, resource-id
+            timestamp_element: Element config with bounds and resource id
 
         Returns:
             Current timestamp text or None if not found
         """
         try:
-            # Get current screen elements
-            elements_response = await self.adb_bridge.get_ui_elements(device_id)
-            if not elements_response or "elements" not in elements_response:
-                return None
+            # Not from the cache, which would never show a change
+            elements = await self.adb_bridge.get_ui_elements(
+                device_id, force_refresh=True
+            )
 
-            elements = elements_response["elements"]
+            # Match by resource id, or by bounds if the element has none
+            resource_id = self._spec_resource_id(timestamp_element)
+            if resource_id:
+                elements = [
+                    el for el in elements if el.get("resource_id") == resource_id
+                ]
 
-            # Find element by matching resource-id (most reliable) or bounds
-            for el in elements:
-                # Match by resource-id (most reliable)
-                if timestamp_element.get("resource-id"):
-                    if el.get("resource-id") == timestamp_element.get("resource-id"):
-                        return el.get("text", "").strip()
-
-                # Match by bounds (if resource-id not available)
-                if timestamp_element.get("bounds"):
-                    ts_bounds = timestamp_element["bounds"]
-                    el_bounds = el.get("bounds", {})
-
-                    # Check if bounds match (with small tolerance of ±10px)
-                    if (
-                        abs(el_bounds.get("x", 0) - ts_bounds.get("x", 0)) < 10
-                        and abs(el_bounds.get("y", 0) - ts_bounds.get("y", 0)) < 10
+            match = elements[0] if resource_id and elements else None
+            target = timestamp_element.get("bounds")
+            if target:
+                for el in elements:
+                    bounds = el.get("bounds")
+                    # Small tolerance (10px)
+                    if bounds and all(
+                        abs(bounds.get(axis, 0) - target.get(axis, 0)) < 10
+                        for axis in ("x", "y")
                     ):
-                        return el.get("text", "").strip()
+                        match = el
+                        break
 
-            return None
+            return (match.get("text") or "").strip() if match else None
 
         except Exception as e:
             logger.error(f"  Failed to extract timestamp text: {e}")
             return None
+
+    async def _execute_guarded_launch_app(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """Launch step that stops the whole flow if it fails (see execute_flow)."""
+        success = await self._execute_launch_app(device_id, step, result)
+        result.launch_failed = not success
+        return success
 
     async def _execute_launch_app(
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
@@ -1777,6 +1885,11 @@ class FlowExecutor:
         If step description suggests navigation (contains 'Navigate to'),
         verifies the screen changed after tap.
         """
+        if getattr(step, "target_screen_id", None):
+            return await self._execute_learned_step(device_id, step, result)
+        if getattr(step, "strict", False):
+            return await self._execute_strict_tap(device_id, step, result)
+
         tap_x = step.x
         tap_y = step.y
         element_meta = getattr(step, "element", None)
@@ -1797,7 +1910,12 @@ class FlowExecutor:
 
             try:
                 elements_response = await self.adb_bridge.get_ui_elements(
-                    device_id, bounds_only=False
+                    device_id,
+                    bounds_only=False,
+                    # A cached dump can be a fast one without content_desc
+                    force_refresh=bool(
+                        element_matcher.get(element_meta, "content_desc_pattern")
+                    ),
                 )
                 ui_elements = (
                     elements_response.get("elements", elements_response)
@@ -1812,6 +1930,10 @@ class FlowExecutor:
                     stored_bounds=stored_bounds,
                     element_path=element_path,
                     parent_path=parent_path,
+                    content_desc=element_matcher.get(element_meta, "content_desc"),
+                    content_desc_pattern=element_matcher.get(
+                        element_meta, "content_desc_pattern"
+                    ),
                 )
                 if match.found and match.bounds:
                     tap_x = int(match.bounds["x"] + (match.bounds["width"] / 2))
@@ -1914,6 +2036,102 @@ class FlowExecutor:
             except Exception as e:
                 logger.debug(f"  Could not verify navigation: {e}")
 
+        return True
+
+    async def _execute_learned_step(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """
+        Tap or Back between two learned screens, as in a Smart Flow.
+
+        Sent at most once, and only on expected_screen_id. Anything else than
+        ending up on target_screen_id ends the flow (see learned_path.py).
+        """
+        package = step.screen_package
+        graph = self.navigation_manager and self.navigation_manager.get_graph(package)
+        screens = graph.screens if graph else {}
+        source = screens.get(step.expected_screen_id)
+        target = screens.get(step.target_screen_id)
+        if not source or not target:
+            raise strict_tap.StrictTapError(
+                "its screens are no longer learned, generate the flow again"
+            )
+
+        spec = step.element or {}
+        action = TransitionAction(
+            action_type=step.step_type,
+            element_resource_id=element_matcher.get(spec, "resource_id"),
+            element_text=element_matcher.get(spec, "text"),
+            element_content_desc=element_matcher.get(spec, "content_desc"),
+            element_class=element_matcher.get(spec, "class"),
+        )
+
+        def count_input():
+            # Counted first: an input that raises may still have reached the device
+            result.strict_taps_sent += 1
+
+        try:
+            arrived = await learned_path.run_step(
+                self.adb_bridge,
+                device_id,
+                package,
+                action,
+                source,
+                target,
+                before_input=count_input,
+            )
+        except learned_path.ReplayStopped as e:
+            raise strict_tap.StrictTapError(str(e)) from e
+        if not arrived:
+            raise strict_tap.StrictTapError(
+                f"{target.display_name or target.activity} did not open"
+            )
+        return True
+
+    async def _execute_strict_tap(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """
+        Tap one uniquely matched element, or nothing (#27, see strict_tap.py).
+
+        The tap is sent at most once. If the expected activity does not open,
+        that is reported, but unlike a normal tap it is not repeated.
+        """
+        tap_x, tap_y = await strict_tap.locate(
+            self.adb_bridge, device_id, step.element
+        )
+        logger.info(f"  [Strict tap] One match, tapping at ({tap_x}, {tap_y})")
+        # Counted first: a tap that raises may still have reached the device
+        result.strict_taps_sent += 1
+        try:
+            await self.adb_bridge.tap(device_id, tap_x, tap_y)
+        except Exception as e:
+            raise strict_tap.StrictTapError(f"tap failed: {e}") from e
+
+        if not step.expected_activity:
+            return True
+        await asyncio.sleep(0.8)  # Wait for screen transition
+        try:
+            activity = await self.adb_bridge.get_current_activity(device_id)
+        except Exception as e:
+            logger.debug(f"  Could not verify navigation: {e}")
+            return True
+        if self._activity_matches(activity, step.expected_activity):
+            return True
+
+        result.navigation_failures.append(
+            {
+                "step_description": step.description
+                or f"Strict tap at ({tap_x}, {tap_y})",
+                "expected_activity": step.expected_activity,
+                "actual_activity": activity,
+                "tap_coordinates": {"x": tap_x, "y": tap_y},
+            }
+        )
+        reason = f"tapped, but {step.expected_activity} did not open"
+        if result.strict_mode:
+            raise strict_tap.StrictTapError(reason)
+        logger.warning(f"  [Strict tap] {reason}, continuing (strict_mode=False)")
         return True
 
     async def _execute_swipe(
@@ -2250,6 +2468,8 @@ class FlowExecutor:
         # Check which sensors actually need updating based on their individual intervals
         sensors_to_capture = []
         sensors_skipped = []
+        if getattr(result, "age_labels", None) is None:  # Not part of a flow run
+            result.age_labels = age_labels.AgeLabels()
 
         for sensor_id in step.sensor_ids:
             sensor = self.sensor_manager.get_sensor(device_id, sensor_id)
@@ -2257,15 +2477,25 @@ class FlowExecutor:
                 # Try stable ID lookup
                 sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
 
-            needs_update, seconds_until = self._sensor_needs_update(sensor, device_id)
+            needs_update, seconds_until = self._sensor_needs_update(
+                sensor, device_id, sensor_id, getattr(result, "intervals", None)
+            )
+            check = getattr(result, "reading_check", None)
+            if check and check.involves(sensor_id):
+                needs_update = True
+            if sensor_id in result.age_labels.needed:
+                needs_update = True
 
-            if needs_update:
+            if needs_update or result.force_execute:
                 sensors_to_capture.append(sensor_id)
             else:
                 sensors_skipped.append((sensor_id, sensor.friendly_name if sensor else sensor_id, seconds_until))
 
+        result.due.extend(sensors_to_capture)
+
         # Log skipped sensors
         if sensors_skipped:
+            result.not_due.extend(sensor_id for sensor_id, _, _ in sensors_skipped)
             skipped_names = [f"{name} ({int(secs)}s remaining)" for _, name, secs in sensors_skipped]
             logger.info(f"  [Interval] Skipping {len(sensors_skipped)} sensors (not due yet): {', '.join(skipped_names)}")
 
@@ -2275,6 +2505,9 @@ class FlowExecutor:
             return True  # Success - nothing to capture, but not a failure
 
         logger.debug(f"  Capturing {len(sensors_to_capture)}/{len(step.sensor_ids)} sensors (interval-based filtering)")
+
+        # Freshness (#26): ids already handled, so a late error can't relabel them
+        freshness_done = set()
 
         try:
             # 0a. Quick check for NotificationShade/StatusBar - dismiss immediately if present
@@ -2309,15 +2542,10 @@ class FlowExecutor:
                 first_sensor = self.sensor_manager.get_sensor(
                     device_id, step.sensor_ids[0]
                 )
-                if (
-                    first_sensor
-                    and first_sensor.source
-                    and first_sensor.source.element_resource_id
-                ):
-                    # Extract package from resource ID (e.g., "com.byd.bydautolink:id/tem_tv" -> "com.byd.bydautolink")
-                    resource_id = first_sensor.source.element_resource_id
-                    if ":id/" in resource_id:
-                        expected_package = resource_id.split(":id/")[0]
+                if first_sensor and first_sensor.source:
+                    expected_package = app_package(
+                        first_sensor.source.element_resource_id
+                    )
 
             current_activity = await self.adb_bridge.get_current_activity(device_id)
             current_package = (
@@ -2425,6 +2653,8 @@ class FlowExecutor:
                             and expected_package
                             and current_package != expected_package
                         ):
+                            if result.reading_again:
+                                raise RuntimeError("the app is not open")
                             logger.info(
                                 f"  Attempting recovery: launching {expected_package}"
                             )
@@ -2468,6 +2698,8 @@ class FlowExecutor:
                     logger.warning(
                         f"  Wrong app in foreground: {current_package} (expected: {expected_package})"
                     )
+                    if result.reading_again:
+                        raise RuntimeError("the app is not open")
 
                     # Try to recover by launching the expected app
                     logger.info(
@@ -2513,10 +2745,16 @@ class FlowExecutor:
                 else:
                     logger.debug(f"  Correct app in foreground: {current_package}")
 
+            if result.reading_check:
+                await self._check_app_of_second_reading(device_id, result)
+
             # 1. Capture screenshot
             screenshot_bytes = await self.adb_bridge.capture_screenshot(device_id)
             if not screenshot_bytes:
                 logger.error("  Failed to capture screenshot")
+                await self._record_capture_failures(
+                    device_id, sensors_to_capture, "screenshot_failed", result
+                )
                 return False
 
             # Convert to PIL Image for text extraction
@@ -2524,13 +2762,39 @@ class FlowExecutor:
 
             # 2. Get UI elements with FULL info for smart element detection
             # (not bounds_only - we need resource_id, text, class for smart matching)
+            # An age label (#26) counts from the moment of the dump, so for those
+            # sensors a dump cached by an earlier step will not do.
+            # For a linked sensor the value must not be older than the label.
+            has_age_label = any(
+                source_time.uses_label(sensor) or age_labels.uses_link(sensor)
+                for sensor in (
+                    self.sensor_manager.get_sensor(device_id, sid)
+                    or self._find_sensor_by_stable_id(device_id, sid)
+                    for sid in sensors_to_capture
+                )
+            )
+            # A cached dump can also be a fast one without content_desc (#27)
+            needs_descriptions = any(
+                element_matcher.sensor_uses_content_desc(
+                    self.sensor_manager.get_sensor(device_id, sid)
+                    or self._find_sensor_by_stable_id(device_id, sid)
+                )
+                for sid in sensors_to_capture
+            )
+            # A comparison needs what is on the screen now (#27)
+            check = getattr(result, "reading_check", None)
+            is_compared = bool(check) and any(map(check.involves, sensors_to_capture))
+            snapshot_time = freshness.utcnow()
             ui_elements = await self.adb_bridge.get_ui_elements(
-                device_id, bounds_only=False
+                device_id,
+                force_refresh=has_age_label or needs_descriptions or is_compared,
+                bounds_only=False,
             )
 
             # 3. Extract each sensor and collect for batch publishing
             # Only process sensors that need updating (filtered by interval above)
             sensor_updates = []  # List of (sensor, value) tuples for batch publishing
+            failed_reads = []  # (sensor, reason) for freshness tracking (#26)
             cached_count = 0
             empty_count = 0  # Element found but extraction yielded nothing usable
             interval_skipped_count = len(step.sensor_ids) - len(sensors_to_capture)
@@ -2540,6 +2804,7 @@ class FlowExecutor:
                     cached_value = self._session_captured_sensors[sensor_id]
                     result.captured_sensors[sensor_id] = cached_value
                     cached_count += 1
+                    freshness_done.add(sensor_id)  # not a new read
                     logger.debug(
                         f"  Sensor {sensor_id}: using cached value '{cached_value}'"
                     )
@@ -2564,18 +2829,29 @@ class FlowExecutor:
                             "height": sensor.source.custom_bounds.height,
                         }
 
-                    match = self.element_finder.find_element(
-                        ui_elements=ui_elements,
-                        resource_id=sensor.source.element_resource_id,
-                        element_text=sensor.source.element_text,
-                        element_class=sensor.source.element_class,
-                        stored_bounds=stored_bounds,
-                    )
+                    anchored = getattr(sensor.source, "anchored", None)
+                    desc_spec = element_matcher.source_spec(sensor.source)
+                    if anchored:
+                        # #27: anchor is rechecked in this same snapshot, and a
+                        # miss or an ambiguous match fails only this sensor.
+                        match = self._anchored_match(ui_elements, anchored)
+                    elif desc_spec:
+                        # Same rule: one match or a failed read
+                        match = self._content_desc_match(ui_elements, desc_spec)
+                    else:
+                        match = self.element_finder.find_element(
+                            ui_elements=ui_elements,
+                            resource_id=sensor.source.element_resource_id,
+                            element_text=sensor.source.element_text,
+                            element_class=sensor.source.element_class,
+                            stored_bounds=stored_bounds,
+                        )
 
                     if not match.found:
                         logger.warning(
                             f"  Could not locate element for {sensor.friendly_name}: {match.message}"
                         )
+                        failed_reads.append((sensor, freshness.REASON_NOT_FOUND))
                         continue
 
                     # Log detection method for debugging
@@ -2589,8 +2865,11 @@ class FlowExecutor:
 
                     # Extract value from element's text using extraction rule
                     raw_text = match.element.get("text", "") if match.element else ""
+                    if (anchored or desc_spec) and match.element and not raw_text:
+                        raw_text = anchored_selector.element_text(match.element)
+                    used_fallback = False
                     if raw_text:
-                        value = self.text_extractor.extract(
+                        value, used_fallback = self.text_extractor.extract_outcome(
                             raw_text, sensor.extraction_rule
                         )
                     else:
@@ -2602,6 +2881,7 @@ class FlowExecutor:
                             if sensor.extraction_rule
                             else None
                         )
+                        used_fallback = value is not None
 
                     # Empty/missing extraction is a failed capture, not a value.
                     # Keep last good current_value + last_updated, don't cache,
@@ -2615,11 +2895,25 @@ class FlowExecutor:
                             f"(raw text {raw_text!r}), keeping last value"
                         )
                         empty_count += 1
+                        failed_reads.append((sensor, freshness.REASON_EMPTY))
+                        continue
+
+                    # Tracked sensors (#26): a fallback is a failed read. Keep
+                    # the last good value; publishing it would look like data.
+                    if used_fallback and freshness.is_tracked(sensor):
+                        logger.warning(
+                            f"  Only the fallback was available for "
+                            f"{sensor.friendly_name}, keeping last value"
+                        )
+                        empty_count += 1
+                        failed_reads.append((sensor, freshness.REASON_FALLBACK))
                         continue
 
                     # Store in result and session cache
                     result.captured_sensors[sensor_id] = value
                     self._session_captured_sensors[sensor_id] = value  # Cache for dedup
+                    if check and not used_fallback:
+                        check.note(sensor_id, value)
 
                     logger.debug(f"  Captured {sensor.friendly_name}: {value}")
 
@@ -2628,7 +2922,8 @@ class FlowExecutor:
 
                     # Check if element moved significantly from stored position
                     if (
-                        match.method != "stored_bounds"
+                        match.method
+                        not in ("stored_bounds", "anchored", "content_desc_unique")
                         and stored_bounds
                         and match.bounds
                     ):
@@ -2670,31 +2965,36 @@ class FlowExecutor:
 
                 except Exception as e:
                     logger.error(f"  Failed to extract sensor {sensor_id}: {e}")
+                    failed_reads.append(
+                        (sensor, f"{freshness.REASON_EXTRACTION_ERROR}: {e}")
+                    )
                     # Continue with other sensors (don't fail entire step)
 
-            # 4. Ensure MQTT discovery is published before state (auto-recreates deleted entities)
-            if sensor_updates:
-                for sensor, _ in sensor_updates:
-                    try:
-                        await self.mqtt_manager.publish_discovery(sensor)
-                    except Exception as e:
-                        logger.debug(f"  Discovery publish for {sensor.sensor_id}: {e}")
-
-            # 5. Batch publish all sensor states at once (20-30% faster)
-            if sensor_updates:
-                batch_result = await self.mqtt_manager.publish_state_batch(
-                    sensor_updates
+            # Freshness (#26): one clock for this capture. Record before publishing
+            # so the state's attributes carry it. No-op for sensors not opted in.
+            capture_time = freshness.utcnow()
+            readings = [
+                reading_check.Reading(
+                    sensor, value, capture_time, ui_elements, snapshot_time
                 )
-                logger.debug(
-                    f"  Batch published {batch_result['success']}/{len(sensor_updates)} sensors to MQTT"
-                )
+                for sensor, value in sensor_updates
+            ]
+            freshness_done.update(sensor.sensor_id for sensor, _ in sensor_updates)
+            result.tried_sensors.update(freshness_done)
+            if check:
+                readings, rejected = check.split(readings)
+                for reading, reason in rejected:
+                    await self._reject_readings([reading], reason, result)
+            for sensor, reason in failed_reads:
+                freshness_done.add(sensor.sensor_id)
+                result.tried_sensors.add(sensor.sensor_id)
+                result.age_labels.forget(sensor.sensor_id)
+                if check:
+                    check.note_failure(sensor.sensor_id)
+                if freshness.record_failure(sensor, reason, now=capture_time):
+                    await self._persist_failed_read(sensor)
 
-                # 6. Persist captured sensor values to disk (fixes stale current_value issue)
-                for sensor, value in sensor_updates:
-                    sensor.current_value = str(value) if value is not None else None
-                    sensor.last_updated = datetime.now(timezone.utc)
-                    self.sensor_manager.update_sensor(sensor)
-                    logger.debug(f"  Persisted {sensor.friendly_name} = {value}")
+            await self._publish_readings(readings, result)
 
             # Log capture results
             fresh_count = len(sensor_updates)
@@ -2724,7 +3024,297 @@ class FlowExecutor:
 
         except Exception as e:
             logger.error(f"  Sensor capture failed: {e}", exc_info=True)
+            await self._record_capture_failures(
+                device_id,
+                [sid for sid in sensors_to_capture if sid not in freshness_done],
+                f"{freshness.REASON_CAPTURE_ERROR}: {e}",
+                result,
+            )
             return False
+
+    async def _publish_readings(self, readings, result) -> None:
+        """Record, publish and save what was read (freshness goes out with it)."""
+        for r in readings:
+            freshness.record_success(r.sensor, now=r.capture_time, value=r.value)
+            source_time.record_from_label(r.sensor, r.ui_elements, r.snapshot_time)
+            result.age_labels.note(r.sensor, r.ui_elements, r.snapshot_time)
+        for r in readings:  # After all labels, whatever the order of the sensors
+            result.age_labels.record(r.sensor, r.ui_elements, r.snapshot_time)
+
+        # Ensure MQTT discovery is published before state (auto-recreates deleted entities)
+        for r in readings:
+            try:
+                await self.mqtt_manager.publish_discovery(r.sensor)
+            except Exception as e:
+                logger.debug(f"  Discovery publish for {r.sensor.sensor_id}: {e}")
+
+        # Batch publish all sensor states at once (20-30% faster)
+        if readings:
+            batch_result = await self.mqtt_manager.publish_state_batch(
+                [(r.sensor, r.value) for r in readings]
+            )
+            logger.debug(
+                f"  Batch published {batch_result['success']}/{len(readings)} sensors to MQTT"
+            )
+
+        # Persist captured sensor values to disk (fixes stale current_value issue)
+        error = None
+        for r in readings:
+            r.sensor.current_value = str(r.value) if r.value is not None else None
+            r.sensor.last_updated = r.capture_time
+            if getattr(result, "intervals", None):
+                result.intervals.note_reading(r.sensor)
+            try:
+                self.sensor_manager.update_sensor(r.sensor)
+                logger.debug(f"  Persisted {r.sensor.friendly_name} = {r.value}")
+            except Exception as e:  # E.g. deleted meanwhile. Save the others first
+                error = error or e
+        if error:
+            raise error
+
+    async def _reject_readings(self, readings, reason: str, result) -> None:
+        """Readings that must not be published count as failed reads (#27)."""
+        now = freshness.utcnow()
+        for r in readings:
+            logger.warning(f"  Not publishing {r.sensor.friendly_name}: {reason}")
+            self._forget_reading(r.sensor.sensor_id, result)
+        for r in self._with_current_sensors(readings):
+            if freshness.record_failure(r.sensor, reason, now=now):
+                await self._persist_failed_read(r.sensor)
+
+    def _forget_reading(self, sensor_id: str, result) -> None:
+        """A value that was not published must not show up in the results."""
+        result.captured_sensors.pop(sensor_id, None)
+        self._session_captured_sensors.pop(sensor_id, None)
+        for step_result in result.step_results:
+            step_result.details.get("sensors", {}).pop(sensor_id, None)
+
+    def _with_current_sensors(self, readings) -> list:
+        """The sensors may have been edited or deleted while they were held back."""
+        current = []
+        for r in readings:
+            sensor = self.sensor_manager.get_sensor(
+                r.sensor.device_id, r.sensor.sensor_id
+            )
+            if sensor:
+                current.append(dataclasses.replace(r, sensor=sensor))
+        return current
+
+    async def _check_app_of_second_reading(self, device_id: str, result) -> None:
+        """A second reading may only come from an app this run already read from."""
+        activity = await self.adb_bridge.get_current_activity(device_id)
+        package, separator, _ = (activity or "").partition("/")
+        if not separator:  # Not known, such as for a popup
+            return
+        if not result.reading_again:
+            result.apps_read.add(package)
+        elif result.apps_read and package not in result.apps_read:
+            raise RuntimeError("the app is not open")
+
+    async def _reject_unchecked_readings(self, result) -> List[str]:
+        """At the end of a flow: readings whose comparison was never reached."""
+        if not result.reading_check:
+            return []
+        readings = result.reading_check.take_unchecked()
+        await self._reject_readings(
+            readings, reading_check.REASON_NOT_COMPARED, result
+        )
+        return [r.sensor.sensor_id for r in readings]
+
+    async def _execute_compare_sensors(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> bool:
+        """
+        Publish the dependent readings only if the others agree (#27).
+
+        See utils/reading_check.py. Fails if they do not, but the flow goes on,
+        unless the way back for a second reading failed: then the phone may be on
+        any screen.
+        """
+        check = result.reading_check
+        if check is None:  # Run on its own, so nothing was read
+            check = result.reading_check = reading_check.ReadingCheck([step])
+        if check.is_decided(step):  # In a loop: once per run
+            return check.agreed(step)
+
+        reason, message = check.compare(step)
+        dropped = []
+        try:
+            if reason == reading_check.REASON_DISAGREE and step.reread_steps:
+                logger.info(f"  {message}, reading them once more")
+                dropped = check.start_reread(step)
+                result.reading_again = True
+                await self._read_again(device_id, step, result)
+                reason, message = check.compare(step)
+        finally:
+            result.reading_again = False
+            # Also if reading again failed: nothing may stay held back
+            held = check.decide(step, reason, message)
+            again = {r.sensor.sensor_id for r in held}
+            if reason:
+                await self._reject_readings(held, reason, result)
+            # Read next to values that did not agree, and not read again since
+            for r in dropped:
+                sensor_id = r.sensor.sensor_id
+                if check.is_missed(sensor_id):  # Already counted as failed
+                    self._forget_reading(sensor_id, result)
+                elif sensor_id not in again:
+                    await self._reject_readings(
+                        [r], reason or reading_check.REASON_DISAGREE, result
+                    )
+        logger.info(f"  {message}")
+        if reason:
+            result.error_message = result.error_message or message
+            return False
+        await self._publish_readings(self._with_current_sensors(held), result)
+        return True
+
+    async def _read_again(
+        self, device_id: str, step: FlowStep, result: FlowExecutionResult
+    ) -> None:
+        last = step.reread_steps[-1]
+        for nested in step.reread_steps:
+            for sensor_id in nested.sensor_ids or []:
+                self._session_captured_sensors.pop(sensor_id, None)
+            try:
+                success = await self._execute_single_step(device_id, nested, result)
+            except strict_tap.StrictTapError:
+                result.stop_flow = True
+                raise
+            if nested.step_type == FlowStepType.CAPTURE_SENSORS:
+                # Judged by the comparison. Without a value there is no need to go
+                # on, but the next steps of the flow expect the last screen.
+                if nested is not last and any(
+                    map(result.reading_check.is_missed, step.compare_sensor_ids)
+                ):
+                    result.stop_flow = True
+                    return
+            elif not success:
+                result.stop_flow = True
+                raise strict_tap.StrictTapError(
+                    f"could not go back to read again ({nested.step_type} failed)"
+                )
+
+    async def _persist_failed_read(self, sensor) -> None:
+        """Save and publish freshness after a failed read (#26). State is not
+        published, so the last good value stays as it is."""
+        try:
+            self.sensor_manager.update_sensor(sensor)
+        except Exception as e:
+            logger.warning(f"  Could not save failed read for {sensor.sensor_id}: {e}")
+        try:
+            await self.mqtt_manager.publish_attributes(
+                sensor, sensor_attributes(sensor)
+            )
+        except Exception as e:
+            logger.debug(f"  Attribute publish for {sensor.sensor_id}: {e}")
+
+    def _plan_reads(self, device_id: str, steps, result) -> Dict[str, Any]:
+        """Tracked sensors this run should read, with their last attempt (#26)."""
+        planned = {}
+        for step in steps:
+            if step.step_type != FlowStepType.CAPTURE_SENSORS:
+                continue
+            for sensor_id in step.sensor_ids or []:
+                try:
+                    sensor = self.sensor_manager.get_sensor(
+                        device_id, sensor_id
+                    ) or self._find_sensor_by_stable_id(device_id, sensor_id)
+                    # Same rule as in _execute_capture_sensors
+                    if freshness.is_tracked(sensor) and (
+                        result.force_execute
+                        or self._sensor_needs_update(
+                            sensor, device_id, sensor_id, result.intervals
+                        )[0]
+                        or (
+                            result.reading_check
+                            and result.reading_check.involves(sensor_id)
+                        )
+                        or (result.age_labels and sensor_id in result.age_labels.needed)
+                    ):
+                        planned[sensor_id] = freshness.last_attempt(sensor)
+                except Exception as e:  # The capture step reports it
+                    logger.debug(f"  Could not look up sensor {sensor_id}: {e}")
+        return planned
+
+    async def _record_not_reached(self, device_id: str, planned, result) -> None:
+        """At the end of a run: planned sensors it did not try to read (#26).
+
+        One with a newer attempt was read by something else meanwhile."""
+        for sensor_id, attempt_before in planned.items():
+            if sensor_id in result.tried_sensors:
+                continue
+            try:
+                sensor = self.sensor_manager.get_sensor(
+                    device_id, sensor_id
+                ) or self._find_sensor_by_stable_id(device_id, sensor_id)
+                if (
+                    sensor
+                    and freshness.last_attempt(sensor) == attempt_before
+                    and freshness.record_not_reached(sensor)
+                ):
+                    logger.warning(f"  Not reached: {sensor.friendly_name}")
+                    await self._persist_failed_read(sensor)
+            except Exception as e:
+                logger.debug(f"  Could not record {sensor_id} as not reached: {e}")
+
+    async def _record_capture_failures(
+        self, device_id: str, sensor_ids, reason: str, result
+    ) -> None:
+        """Mark opted-in sensors failed when the whole capture failed (#26)."""
+        now = freshness.utcnow()
+        check = getattr(result, "reading_check", None)
+        for sensor_id in sensor_ids or []:
+            result.tried_sensors.add(sensor_id)
+            result.age_labels.forget(sensor_id)
+            if check:
+                check.note_failure(sensor_id)
+            try:
+                sensor = self.sensor_manager.get_sensor(device_id, sensor_id)
+                if not sensor:
+                    sensor = self._find_sensor_by_stable_id(device_id, sensor_id)
+                if sensor and freshness.record_failure(sensor, reason, now=now):
+                    await self._persist_failed_read(sensor)
+            except Exception as e:
+                logger.debug(f"  Could not record failure for {sensor_id}: {e}")
+
+    @staticmethod
+    def _anchored_match(ui_elements, selector) -> ElementMatch:
+        """Run an anchored selector (#27) and shape it like an ElementMatch."""
+        resolved = anchored_selector.resolve(ui_elements or [], selector)
+        if not resolved.found:
+            return ElementMatch(
+                found=False,
+                method="anchored",
+                confidence=0.0,
+                message=f"anchored selector: {resolved.error}",
+            )
+        return ElementMatch(
+            found=True,
+            element=resolved.element,
+            bounds=resolved.element.get("bounds"),
+            method="anchored",
+            confidence=1.0,
+            message="",
+        )
+
+    @staticmethod
+    def _content_desc_match(ui_elements, spec) -> ElementMatch:
+        """The one element with this description (#27), as an ElementMatch."""
+        element, reason = element_matcher.find_unique(ui_elements, spec)
+        if element is None:
+            return ElementMatch(
+                found=False,
+                method="content_desc_unique",
+                message=f"content_desc: {reason}",
+            )
+        return ElementMatch(
+            found=True,
+            element=element,
+            bounds=element.get("bounds"),
+            method="content_desc_unique",
+            confidence=1.0,
+        )
 
     def _find_sensor_by_stable_id(self, current_device_id: str, sensor_id: str):
         """
@@ -2760,45 +3350,67 @@ class FlowExecutor:
             {
                 "text": "Expected Text",
                 "class": "android.widget.TextView"  # optional
+                "content_desc": "Whole description"  # optional (#27)
+                "content_desc_pattern": "Regex for all of it"  # optional (#27)
             }
         """
-        if not step.validation_element:
+        # validation_elements (#27): several elements, all required, checked
+        # against ONE UI dump. validation_element alone works as before.
+        expected = list(step.validation_elements or [])
+        if step.validation_element:
+            expected.insert(0, step.validation_element)
+        if not expected:
             logger.error("  validate_screen step missing validation_element")
             return False
 
-        logger.debug(f"  Validating screen for element: {step.validation_element}")
+        logger.debug(f"  Validating screen for elements: {expected}")
 
         try:
-            # Get UI elements
-            ui_elements = await self.adb_bridge.get_ui_elements(device_id)
+            # One snapshot for every required element. A cached one can be a
+            # fast dump without content_desc.
+            needs_descriptions = any(
+                element_matcher.uses_content_desc(spec) for spec in expected
+            )
+            ui_elements = await self.adb_bridge.get_ui_elements(
+                device_id, **({"force_refresh": True} if needs_descriptions else {})
+            )
 
-            # Search for matching element
-            expected_text = step.validation_element.get("text")
-            expected_class = step.validation_element.get("class")
+            missing = [
+                spec
+                for spec in expected
+                if not any(self._validation_matches(el, spec) for el in ui_elements)
+            ]
+            if missing:
+                logger.warning(
+                    f"  Screen validation failed: {len(missing)}/{len(expected)} "
+                    f"elements not found: {missing}"
+                )
+                return False
 
-            for element in ui_elements:
-                # Check text match
-                if expected_text:
-                    element_text = element.get("text", "")
-                    if expected_text.lower() not in element_text.lower():
-                        continue
-
-                # Check class match (if specified)
-                if expected_class:
-                    element_class = element.get("class", "")
-                    if expected_class != element_class:
-                        continue
-
-                # Found matching element
-                logger.debug(f"  Screen validation passed: found element")
-                return True
-
-            logger.warning(f"  Screen validation failed: element not found")
-            return False
+            logger.debug(f"  Screen validation passed: found {len(expected)} element(s)")
+            return True
 
         except Exception as e:
             logger.error(f"  Screen validation error: {e}", exc_info=True)
             return False
+
+    @staticmethod
+    def _validation_matches(element: Dict[str, Any], spec: Dict[str, Any]) -> bool:
+        """Text is a case-insensitive substring match (as before); class exact.
+        content_desc and content_desc_pattern cover the whole description (#27)."""
+        if not element_matcher.content_desc_matches(element, spec):
+            return False
+        expected_text = spec.get("text")
+        expected_class = spec.get("class")
+        if expected_text:
+            element_text = element.get("text", "") or ""
+            if expected_text.lower() not in element_text.lower():
+                return False
+        if expected_class and expected_class != element.get("class", ""):
+            return False
+        # Neither text nor class (e.g. only resource_id): matched before,
+        # keep that so existing flows behave the same.
+        return True
 
     async def _execute_go_home(
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
@@ -2812,6 +3424,8 @@ class FlowExecutor:
         self, device_id: str, step: FlowStep, result: FlowExecutionResult
     ) -> bool:
         """Press back button"""
+        if getattr(step, "target_screen_id", None):
+            return await self._execute_learned_step(device_id, step, result)
         logger.debug("  Pressing back button")
         await self.adb_bridge.keyevent(device_id, "KEYCODE_BACK")
         return True
@@ -2912,6 +3526,8 @@ class FlowExecutor:
         Condition types:
         - "element_exists:text=Hello" - Check if UI element with text exists
         - "element_exists:resource-id=button_ok" - Check by resource ID
+        - "element_exists:content-desc=Start" - Whole accessibility description
+        - "element_exists:content-desc~=Start.*" - Regex for the whole description
         - "var:counter>5" - Compare variable value
         - "var:status==success" - String comparison
         - "screen_activity:MainActivity" - Check current activity
@@ -2948,7 +3564,9 @@ class FlowExecutor:
 
             return True
 
-        except (LoopBreakException, LoopContinueException):
+        except (LoopControlSignal, strict_tap.StrictTapError):
+            # break_loop / continue_loop belong to the enclosing loop (#28).
+            # A failed strict tap ends everything around it (#27).
             raise
         except Exception as e:
             logger.error(f"  Conditional evaluation failed: {e}")
@@ -2961,6 +3579,8 @@ class FlowExecutor:
         Supported formats:
         - element_exists:text=Hello
         - element_exists:resource-id=btn_ok
+        - element_exists:content-desc=Start (whole description)
+        - element_exists:content-desc~=Start.* (regex, whole description)
         - var:name==value
         - var:count>5
         - screen_activity:MainActivity
@@ -2970,13 +3590,27 @@ class FlowExecutor:
                 # Check if UI element exists
                 criteria = condition[15:]  # Remove prefix
                 key, value = criteria.split("=", 1)
+
+                desc_spec = element_matcher.condition_spec(condition)
+                if desc_spec:
+                    # A cached dump can be a fast one without content_desc
+                    ui_elements = await self.adb_bridge.get_ui_elements(
+                        device_id, force_refresh=True
+                    )
+                    return any(
+                        element_matcher.content_desc_matches(elem, desc_spec)
+                        for elem in ui_elements
+                    )
+
                 ui_elements = await self.adb_bridge.get_ui_elements(device_id)
 
                 for elem in ui_elements:
                     if key == "text" and elem.get("text") == value:
                         return True
-                    elif key == "resource-id" and elem.get("resource-id") == value:
-                        return True
+                    elif key == "resource-id" and value:
+                        resource_id = elem.get("resource_id") or ""
+                        if value in (resource_id, resource_id.split(":id/")[-1]):
+                            return True
                     elif key == "class" and elem.get("class") == value:
                         return True
                 return False
@@ -3061,6 +3695,10 @@ class FlowExecutor:
         Returns:
             True if step succeeded, False otherwise
         """
+        if result.launch_failed:
+            # An earlier nested launch missed its screen: do nothing else
+            return False
+
         handler = self.step_handlers.get(step.step_type)
         if not handler:
             logger.error(f"  Unknown nested step type: {step.step_type}")
@@ -3068,8 +3706,9 @@ class FlowExecutor:
 
         try:
             return await handler(device_id, step, result)
-        except (LoopBreakException, LoopContinueException):
-            # Only the innermost enclosing loop can consume these signals.
+        except (LoopControlSignal, strict_tap.StrictTapError):
+            # Loop control is not a failure: let it reach the enclosing loop
+            # (#28). A failed strict tap must not be skipped over (#27).
             raise
         except Exception as e:
             logger.error(f"  Nested step {step.step_type} failed: {e}")
@@ -3154,7 +3793,7 @@ class FlowExecutor:
                 for expected_elem in step.expected_ui_elements:
                     expected_text = expected_elem.get("text")
                     expected_class = expected_elem.get("class")
-                    expected_resource_id = expected_elem.get("resource-id")
+                    expected_resource_id = self._spec_resource_id(expected_elem)
 
                     # Search for matching element
                     for elem in ui_elements:
@@ -3163,7 +3802,7 @@ class FlowExecutor:
                             break
                         if expected_class and elem.get("class") == expected_class:
                             if expected_resource_id:
-                                if elem.get("resource-id") == expected_resource_id:
+                                if elem.get("resource_id") == expected_resource_id:
                                     matched_count += 1
                                     break
                             else:
@@ -3449,23 +4088,22 @@ class FlowExecutor:
                         logger.info(
                             f"  [StateValidation] Navigating from home to target screen"
                         )
-                        path = self.navigation_manager.find_path(
-                            package, graph.home_screen_id, step.expected_screen_id
+                        path = learned_path.find_path(
+                            self.navigation_manager,
+                            package,
+                            graph.home_screen_id,
+                            step.expected_screen_id,
                         )
-                        if path:
-                            for transition in path.transitions:
-                                success = await self._execute_transition_action(
-                                    device_id, transition
-                                )
-                                if not success:
-                                    logger.warning(
-                                        "  [StateValidation] Navigation from home failed"
-                                    )
-                                    # Continue anyway - maybe close enough
-                                    break
-                                await asyncio.sleep(0.5)
-                            logger.info(
-                                "  [StateValidation] Navigation from home completed"
+                        if path and not await learned_path.replay(
+                            self.adb_bridge,
+                            self.navigation_manager,
+                            device_id,
+                            package,
+                            path,
+                        ):
+                            # The state is validated again after recovery
+                            logger.warning(
+                                "  [StateValidation] Navigation from home failed"
                             )
 
                 return True
@@ -3503,9 +4141,8 @@ class FlowExecutor:
         Strategy:
         1. Identify current screen
         2. Find path in navigation graph
-        3. Execute each transition action
-        4. Verify we reached target screen
-        5. If failed, restart app and try from home
+        3. Follow it, checking every screen and element (see learned_path.py)
+        4. Without a path, restart the app and try from home
 
         Args:
             device_id: Device ID
@@ -3518,34 +4155,22 @@ class FlowExecutor:
         logger.info(f"[Navigation] Navigating to screen {target_screen_id[:8]}...")
 
         try:
-            # Step 1: Identify current screen
-            current_activity = await self.adb_bridge.get_current_activity(
-                device_id, as_dict=True
+            screen = await learned_path.read_screen(
+                self.adb_bridge, device_id, package
             )
-            if not current_activity:
-                logger.warning("[Navigation] Could not get current activity")
-                return False
-
-            # Get UI elements for screen identification
-            ui_elements = await self._get_screen_elements(device_id)
-            landmarks = extract_ui_landmarks(ui_elements)
-            current_screen_id = compute_screen_id(
-                current_activity.get("activity", ""), landmarks
-            )
-
-            # Already on target screen?
-            if current_screen_id == target_screen_id:
+            if screen and screen.screen_id == target_screen_id:
                 logger.info("[Navigation] Already on target screen")
                 return True
 
-            # Step 2: Find path in navigation graph
-            path = self.navigation_manager.find_path(
-                package, current_screen_id, target_screen_id
+            path = screen and learned_path.find_best_path(
+                self.navigation_manager,
+                package,
+                screen,
+                lambda screen_id, _: screen_id == target_screen_id,
             )
-
             if not path:
                 logger.warning(
-                    f"[Navigation] No path found from {current_screen_id[:8]}... to {target_screen_id[:8]}..."
+                    f"[Navigation] No path found to {target_screen_id[:8]}..."
                 )
                 # Try from home screen as fallback
                 return await self._navigate_via_home(
@@ -3553,44 +4178,9 @@ class FlowExecutor:
                 )
 
             logger.info(f"[Navigation] Found path with {path.hop_count} steps")
-
-            # Step 3: Execute each transition
-            for i, transition in enumerate(path.transitions):
-                logger.debug(
-                    f"[Navigation] Executing transition {i+1}/{path.hop_count}"
-                )
-
-                success = await self._execute_transition_action(device_id, transition)
-                if not success:
-                    logger.warning(f"[Navigation] Transition {i+1} failed")
-                    return False
-
-                # Wait for screen transition
-                await asyncio.sleep(0.5)
-
-                # Update transition statistics
-                self.navigation_manager.update_transition_stats(
-                    package, transition.transition_id, success=True, time_ms=500
-                )
-
-            # Step 4: Verify we reached target
-            final_activity = await self.adb_bridge.get_current_activity(
-                device_id, as_dict=True
+            return await learned_path.replay(
+                self.adb_bridge, self.navigation_manager, device_id, package, path
             )
-            final_elements = await self._get_screen_elements(device_id)
-            final_landmarks = extract_ui_landmarks(final_elements)
-            final_screen_id = compute_screen_id(
-                final_activity.get("activity", ""), final_landmarks
-            )
-
-            if final_screen_id == target_screen_id:
-                logger.info("[Navigation] Successfully navigated to target screen")
-                return True
-            else:
-                logger.warning(
-                    f"[Navigation] Ended on wrong screen: {final_screen_id[:8]}... instead of {target_screen_id[:8]}..."
-                )
-                return False
 
         except Exception as e:
             logger.error(f"[Navigation] Navigation failed: {e}", exc_info=True)
@@ -3630,90 +4220,16 @@ class FlowExecutor:
             logger.info("[Navigation] Target is home screen, already there")
             return True
 
-        path = self.navigation_manager.find_path(
-            package, home_screen_id, target_screen_id
+        path = learned_path.find_path(
+            self.navigation_manager, package, home_screen_id, target_screen_id
         )
         if not path:
             logger.warning("[Navigation] No path found from home to target")
             return False
 
-        # Execute path from home
-        for transition in path.transitions:
-            success = await self._execute_transition_action(device_id, transition)
-            if not success:
-                return False
-            await asyncio.sleep(0.5)
-
-        return True
-
-    async def _execute_transition_action(self, device_id: str, transition) -> bool:
-        """
-        Execute a single transition action
-
-        Args:
-            device_id: Device ID
-            transition: ScreenTransition with action details
-
-        Returns:
-            True if action executed successfully
-        """
-        action = transition.action
-
-        try:
-            if action.action_type == "tap":
-                await self.adb_bridge.tap(device_id, action.x, action.y)
-
-            elif action.action_type == "swipe":
-                await self.adb_bridge.swipe(
-                    device_id,
-                    action.start_x,
-                    action.start_y,
-                    action.end_x,
-                    action.end_y,
-                    duration=300,
-                )
-
-            elif action.action_type == "go_back":
-                await self.adb_bridge.keyevent(device_id, 4)  # KEYCODE_BACK
-
-            elif action.action_type == "go_home":
-                await self.adb_bridge.keyevent(device_id, 3)  # KEYCODE_HOME
-
-            elif action.action_type == "keyevent" and action.keycode:
-                await self.adb_bridge.keyevent(device_id, action.keycode)
-
-            else:
-                logger.warning(
-                    f"[Navigation] Unknown action type: {action.action_type}"
-                )
-                return False
-
-            return True
-
-        except Exception as e:
-            logger.error(f"[Navigation] Action execution failed: {e}")
-            return False
-
-    async def _get_screen_elements(self, device_id: str) -> list:
-        """
-        Get UI elements from current screen for identification
-
-        Args:
-            device_id: Device ID
-
-        Returns:
-            List of UI element dicts
-        """
-        try:
-            result = await self.adb_bridge.get_ui_elements(device_id, bounds_only=False)
-            if isinstance(result, dict):
-                return result.get("elements", [])
-            elif isinstance(result, list):
-                return result
-            return []
-        except Exception as e:
-            logger.warning(f"[Navigation] Failed to get screen elements: {e}")
-            return []
+        return await learned_path.replay(
+            self.adb_bridge, self.navigation_manager, device_id, package, path
+        )
 
     # ============================================================================
     # Known Starting Point - Ensures Consistent Flow Execution
@@ -3781,7 +4297,11 @@ class FlowExecutor:
         return None
 
     async def _ensure_known_starting_point(
-        self, device_id: str, package_name: str, expected_first_activity: str = None
+        self,
+        device_id: str,
+        package_name: str,
+        expected_first_activity: str = None,
+        result: Optional[FlowExecutionResult] = None,
     ) -> bool:
         """
         Ensure a known starting point for consistent flow execution.
@@ -3800,6 +4320,7 @@ class FlowExecutor:
             device_id: Device ID
             package_name: Package name to launch
             expected_first_activity: Optional specific activity the first step expects
+            result: Gets launch_failed set if the app could not be launched
 
         Returns:
             True if initialization succeeded
@@ -3823,6 +4344,8 @@ class FlowExecutor:
 
             if not success:
                 logger.error(f"  [Init] Failed to launch {package_name}")
+                if result:
+                    result.launch_failed = True
                 return False
 
             await asyncio.sleep(2.5)  # Wait for app to fully load
@@ -3919,10 +4442,12 @@ class FlowExecutor:
         Navigate from current screen to expected screen using multiple fallback strategies.
 
         Strategies (in order):
-        1. Navigation graph path (if UI dump works)
-        2. Activity-based path lookup (match by activity name)
-        3. Common patterns (bottom nav, back button)
-        4. Force restart with specific activity intent
+        1. Learned navigation path, checked at every step (see learned_path.py)
+        2. Back button, if the target is the app's home screen
+        3. Launch the expected activity directly
+
+        Never tap a guessed position here. In a car app it can hit a real
+        control, such as starting the climate.
 
         Args:
             device_id: Device ID
@@ -3938,50 +4463,35 @@ class FlowExecutor:
             if "/" in expected_activity
             else expected_activity
         )
-        current_name = (
-            current_activity.split("/")[-1]
-            if "/" in current_activity
-            else current_activity
-        )
-
         # Strategy 1: Navigation graph with UI-based screen ID
         logger.debug(f"  [Nav] Strategy 1: Navigation graph lookup")
         try:
-            graph = self.navigation_manager.get_graph(package_name)
-            if graph:
-                # Find target and source screens by activity name
-                target_screen_id = None
-                source_screen_id = None
 
-                for sid, screen in graph.screens.items():
-                    if screen.activity:
-                        if expected_name in screen.activity:
-                            target_screen_id = sid
-                        if current_name in screen.activity:
-                            source_screen_id = sid
+            def is_expected(shown) -> bool:
+                return learned_path.same_activity(
+                    shown.activity, expected_activity, package_name
+                )
 
-                if target_screen_id and source_screen_id:
-                    # Direct path lookup by known screen IDs
-                    path = self.navigation_manager.find_path(
-                        package_name, source_screen_id, target_screen_id
-                    )
-                    if path and path.transitions:
-                        logger.info(
-                            f"  [Nav] Found path with {len(path.transitions)} steps"
-                        )
-                        for transition in path.transitions:
-                            await self._execute_transition_action(device_id, transition)
-                            await asyncio.sleep(0.8)
-
-                        # Verify we reached the target
-                        new_activity = await self.adb_bridge.get_current_activity(
-                            device_id
-                        )
-                        if self._activity_matches(new_activity, expected_activity):
-                            return True
-                        logger.debug(
-                            f"  [Nav] Strategy 1 incomplete: on {new_activity}"
-                        )
+            screen = await learned_path.read_screen(
+                self.adb_bridge, device_id, package_name
+            )
+            path = screen and learned_path.find_best_path(
+                self.navigation_manager,
+                package_name,
+                screen,
+                lambda _, node: is_expected(node),
+            )
+            if path:
+                logger.info(f"  [Nav] Found path with {len(path.transitions)} steps")
+                if await learned_path.replay(
+                    self.adb_bridge,
+                    self.navigation_manager,
+                    device_id,
+                    package_name,
+                    path,
+                    is_expected,
+                ):
+                    return True
         except Exception as e:
             logger.debug(f"  [Nav] Strategy 1 failed: {e}")
 
@@ -4029,32 +4539,8 @@ class FlowExecutor:
         except Exception as e:
             logger.debug(f"  [Nav] Strategy 2 failed: {e}")
 
-        # Strategy 3: Try common bottom navigation pattern (first tab = home)
-        logger.debug(f"  [Nav] Strategy 3: Bottom navigation tap")
-        try:
-            # Get screen dimensions
-            screen_info = await self.adb_bridge.get_screen_info(device_id)
-            if screen_info:
-                width = screen_info.get("width", 1080)
-                height = screen_info.get("height", 2400)
-
-                # Tap first bottom nav item (typically Home)
-                # Bottom nav is usually in last 10% of screen height, first item at ~10% width
-                tap_x = int(width * 0.1)
-                tap_y = int(height * 0.95)
-
-                logger.info(f"  [Nav] Tapping bottom nav at ({tap_x}, {tap_y})")
-                await self.adb_bridge.tap(device_id, tap_x, tap_y)
-                await asyncio.sleep(1.0)
-
-                new_activity = await self.adb_bridge.get_current_activity(device_id)
-                if self._activity_matches(new_activity, expected_activity):
-                    return True
-        except Exception as e:
-            logger.debug(f"  [Nav] Strategy 3 failed: {e}")
-
-        # Strategy 4: Force restart with specific activity intent
-        logger.debug(f"  [Nav] Strategy 4: Launch specific activity")
+        # Strategy 3: Launch the expected activity directly
+        logger.debug(f"  [Nav] Strategy 3: Launch specific activity")
         try:
             # Build activity intent command
             full_activity = expected_activity
@@ -4062,9 +4548,7 @@ class FlowExecutor:
                 full_activity = f"{package_name}/{expected_activity}"
 
             # Try starting specific activity
-            result = await self.adb_bridge.execute_command(
-                device_id, f"am start -n {full_activity}"
-            )
+            await self.adb_bridge.start_activity(device_id, full_activity)
 
             await asyncio.sleep(1.5)
 
@@ -4072,7 +4556,7 @@ class FlowExecutor:
             if self._activity_matches(new_activity, expected_activity):
                 return True
         except Exception as e:
-            logger.debug(f"  [Nav] Strategy 4 failed: {e}")
+            logger.debug(f"  [Nav] Strategy 3 failed: {e}")
 
         # All strategies failed
         logger.warning(f"  [Nav] All navigation strategies failed")
@@ -4131,7 +4615,8 @@ class FlowExecutor:
         Supports:
         - Fixed iterations: iterations=5
         - Loop variable: loop_variable="i" sets ${i} to current iteration (0-indexed)
-        - Break/continue via control signals, including inside conditionals
+        - break_loop / continue_loop anywhere in the body, including inside
+          conditionals. They apply to the nearest enclosing loop.
         """
         iterations = step.iterations or 1
         loop_steps = step.loop_steps or []
@@ -4157,6 +4642,8 @@ class FlowExecutor:
             # Execute nested steps
             for nested_step in loop_steps:
                 try:
+                    # break_loop / continue_loop raise a LoopControlSignal, also
+                    # from inside nested conditionals, caught below.
                     success = await self._execute_single_step(
                         device_id, nested_step, result
                     )
@@ -4287,13 +4774,21 @@ class FlowExecutor:
 
 
 # Custom exceptions for loop control flow
-class LoopBreakException(Exception):
+class LoopControlSignal(Exception):
+    """Base for loop control signals. Not an error: nested handlers re-raise it
+    so it reaches the nearest enclosing loop. Outside any loop it surfaces as a
+    failed step."""
+
+
+class LoopBreakException(LoopControlSignal):
     """Signal to break out of current loop"""
 
-    pass
+    def __init__(self):
+        super().__init__("break_loop used outside a loop")
 
 
-class LoopContinueException(Exception):
+class LoopContinueException(LoopControlSignal):
     """Signal to continue to next loop iteration"""
 
-    pass
+    def __init__(self):
+        super().__init__("continue_loop used outside a loop")

@@ -16,6 +16,7 @@ from .flow_models import (
     SensorCollectionFlow,
     FlowList,
     FlowStep,
+    RUN_STATE_FIELDS,
     last_run,
     sensor_to_simple_flow,
 )
@@ -292,6 +293,20 @@ class FlowManager:
         except Exception as e:
             logger.error(f"[FlowManager] Failed to update flow: {e}")
             return False
+
+    def save_run_state(self, flow: SensorCollectionFlow) -> bool:
+        """
+        Save a flow after a run.
+
+        If it was edited during the run, only the run state is saved.
+        Otherwise the run would bring back the old steps.
+        """
+        current = self.get_flow(flow.device_id, flow.flow_id)
+        if current is not None and current is not flow:
+            state = {name: getattr(flow, name) for name in RUN_STATE_FIELDS}
+            state["device_id"] = flow.device_id
+            flow = current.model_copy(update=state)
+        return self.update_flow(flow)
 
     def delete_flow(self, device_id: str, flow_id: str) -> bool:
         """Delete a flow"""

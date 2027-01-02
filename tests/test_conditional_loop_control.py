@@ -26,12 +26,15 @@ def flow(monkeypatch):
                 adb, None, None, None, None, None,
                 execution_history=Mock(), navigation_manager=Mock(),
             )
-        yield SimpleNamespace(executor=executor, adb=adb, step=module.FlowStep)
+        result = module.FlowExecutionResult(
+            flow_id="flow", success=False, executed_steps=0, execution_time_ms=0
+        )
+        yield SimpleNamespace(executor=executor, adb=adb, step=module.FlowStep, result=result)
 
 
 def run_loop(flow, steps):
     loop = flow.step(step_type="loop", iterations=3, loop_steps=steps)
-    return asyncio.run(flow.executor._execute_loop("device", loop, Mock()))
+    return asyncio.run(flow.executor._execute_loop("device", loop, flow.result))
 
 
 def swipe(flow):
@@ -72,4 +75,4 @@ def test_direct_loop_control(flow, signal):
 
 def test_unrelated_handler_error_still_fails_step(flow):
     flow.adb.swipe.side_effect = RuntimeError("Swipe failed")
-    assert not asyncio.run(flow.executor._execute_single_step("device", swipe(flow), Mock()))
+    assert not asyncio.run(flow.executor._execute_single_step("device", swipe(flow), flow.result))
